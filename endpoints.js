@@ -1,4 +1,5 @@
 import express from "express";
+import { timingSafeEqual } from "node:crypto";
 import axios from "axios";
 import cron from "node-cron";
 import { createClient } from "@supabase/supabase-js";
@@ -37,6 +38,75 @@ const client = wrapper(
     },
   })
 );
+
+router.post("/logout", async (req, res) => {
+  const serviceToken = process.env.AB_LOGOUT_TOKEN;
+  if (!serviceToken) {
+    return res.status(503).json({ error: "Logout is not configured." });
+  }
+
+  const supplied = Buffer.from(req.get("Authorization") || "");
+  const expected = Buffer.from(`Bearer ${serviceToken}`);
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+    return res.status(401).json({ error: "Unauthorized." });
+  }
+
+  const { org_uuid, ab_login_uuid } = req.query;
+  const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (typeof org_uuid !== "string" || !uuidPattern.test(org_uuid)
+    || typeof ab_login_uuid !== "string" || !uuidPattern.test(ab_login_uuid)) {
+    return res.status(400).json({ error: "Valid org_uuid and ab_login_uuid are required." });
+  }
+
+  try {
+    const connection = { org_uuid, ab_login_uuid };
+    const { data: session, error: lookupError } = await supabase
+      .from("ab_login_details")
+      .select("cookie, token")
+      .match(connection)
+      .maybeSingle();
+
+    if (lookupError) throw lookupError;
+    if (!session) return res.sendStatus(204);
+
+    if (session.cookie) {
+      const headers = { Cookie: decrypt(session.cookie) };
+      if (session.token) {
+        headers.__requestverificationtoken = decrypt(session.token);
+      }
+
+      try {
+        await axios.delete("https://onlinebank.arubabank.com/api/v2/account/login", {
+          headers,
+          maxRedirects: 0,
+          timeout: 10000,
+        });
+      } catch (error) {
+        console.error("Aruba Bank logout failed:", error.response?.status ?? error.code);
+        return res.status(502).json({ error: "Aruba Bank did not confirm logout." });
+      }
+    }
+
+    const update = supabase
+      .from("ab_login_details")
+      .update({ cookie: null, token: null, cron_active: false })
+      .match(connection);
+    const { data: cleared, error } = await (session.cookie === null
+      ? update.is("cookie", null)
+      : update.eq("cookie", session.cookie))
+      .select("ab_login_uuid")
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!cleared) {
+      return res.status(409).json({ error: "The saved session changed during logout." });
+    }
+    return res.sendStatus(204);
+  } catch (error) {
+    console.error("Failed to clear ABlogin session:", error.message);
+    return res.status(500).json({ error: "Failed to clear session." });
+  }
+});
 
 async function getLoginDetails(org_uuid, ab_login_uuid) {
   const { data, error } = await supabase
