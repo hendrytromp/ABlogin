@@ -1,0 +1,32 @@
+{
+  "name": "aruba-bank-scraper",
+  "version": "1.0.0",
+  "description": "",
+  "keywords": [],
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "main": "main.js",
+  "scripts": {
+    "start": "set \"AB_PROOF_BROWSER=1\" && node main.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.48.1",
+    "axios": "^1.8.5",
+    "axios-cookiejar-support": "^5.0.5",
+    "commander": "^13.1.0",
+    "csv-writer": "^1.6.0",
+    "date-fns": "^4.1.0",
+    "destroy": "^1.2.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "minimist": "^1.2.8",
+    "multer": "2.5.0",
+    "node-cron": "4.6.0",
+    "parse5": "7.3.0",
+    "pdf-parse": "^1.1.1",
+    "playwright": "^1.65.2",
+    "tough-cookie": "^5.1.1",
+    "yargs": "^17.7.2"
+  }
+}

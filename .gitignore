@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.codebase-memory/
+coverage/
+test-results/
+playwright-report/
+*.log
+*.pem
+*.key
+.DS_Store

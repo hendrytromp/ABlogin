@@ -1,0 +1,1593 @@
+import express from "express";
+import axios from "axios";
+import cron from "node-cron";
+import { createClient } from "@supabase/supabase-js";
+import { CookieJar } from "tough-cookie";
+import { wrapper } from "axios-cookiejar-support";
+import dotenv from "dotenv";
+import { decrypt } from "./cryptoHelpers.js";
+import multer from "multer";
+import pdfParse from "pdf-parse/lib/pdf-parse.js"; // ✅ Direct import to avoid test PDF issue
+import { chromium } from "playwright";
+const upload = multer();
+
+
+
+dotenv.config();
+const router = express.Router();
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_KEY = process.env.SUPABASE_KEY;
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+const jar = new CookieJar();
+const client = wrapper(
+  axios.create({
+    jar,
+    withCredentials: true,
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/81.0.4044.122 Safari/537.36",
+      Accept: "application/json; charset=utf-8",
+      "Content-Type": "application/json",
+      DNT: 1,
+      Origin: "https://onlinebank.arubabank.com",
+      Referer: "https://onlinebank.arubabank.com/dashboard",
+    },
+  })
+);
+
+async function getLoginDetails(org_uuid, ab_login_uuid) {
+  const { data, error } = await supabase
+    .from("ab_login_details")
+    .select("cookie, accountId, token")
+    .eq("org_uuid", org_uuid)
+    .eq("ab_login_uuid", ab_login_uuid)
+    .single();
+
+  if (error) {
+    console.error("❌ Supabase fetch error:", error.message);
+    throw new Error("Failed to retrieve login details");
+  }
+
+  if (!data?.cookie || !data?.accountId || !data?.token) {
+    throw new Error("Login details not found or missing fields");
+  }
+
+  return {
+    cookie: decrypt(data.cookie),
+    token: decrypt(data.token),
+    accountId: data.accountId,
+  };
+}
+
+function extractPrimaryAccountId(overview) {
+  const portfolios = overview?.portfolios || [];
+  const products = portfolios[0]?.products || [];
+  return products[0]?.accountId || null;
+}
+
+// Cron: refresh session every 4 minutes for all active sessions
+cron.schedule("*/4 * * * *", async () => {
+  try {
+    const { data: activeSessions, error } = await supabase
+      .from("ab_login_details")
+      .select("org_uuid, ab_login_uuid, cookie, accountId")
+      .eq("cron_active", true);
+
+    if (error) throw new Error("Failed to fetch active sessions");
+
+    for (const { org_uuid, ab_login_uuid, cookie, accountId } of activeSessions) {
+      try {
+        const decryptedCookie = decrypt(cookie);
+        await client.get("https://onlinebank.arubabank.com/api/v2/general/refreshsession", {
+          headers: { Cookie: decryptedCookie },
+        });
+
+        const overview = await getAccountOverview(decryptedCookie);
+        const refreshedAccountId = extractPrimaryAccountId(overview);
+
+        if (!refreshedAccountId) {
+          console.warn(`⚠️ No accountId found after refresh for org: ${org_uuid} (${ab_login_uuid})`);
+        } else if (refreshedAccountId !== accountId) {
+          const { error: updateErr } = await supabase
+            .from("ab_login_details")
+            .update({ accountId: refreshedAccountId })
+            .match({ org_uuid, ab_login_uuid });
+
+          if (updateErr) {
+            console.error(`❌ Failed to update accountId for org: ${org_uuid} (${ab_login_uuid}):`, updateErr.message);
+          } else {
+            console.log(`✅ Updated accountId for org: ${org_uuid} (${ab_login_uuid}) to ${refreshedAccountId}`);
+          }
+        }
+
+        console.log(`🔄 Session refreshed for org: ${org_uuid} (${ab_login_uuid}) at ${new Date().toISOString()}`);
+      } catch (innerErr) {
+        console.error(`❌ Refresh failed for org: ${org_uuid} (${ab_login_uuid}):`, innerErr.message);
+      }
+    }
+  } catch (err) {
+    console.error("❌ Global refresh job failed:", err.message);
+  }
+});
+
+
+export async function switchPortfolioRaw(portfolioId, encryptedCookie) {
+  try {
+    const cookie = decrypt(encryptedCookie);
+    const token = await getVerificationToken(cookie); // 🔥 fetch fresh token using cookie
+
+    const response = await axios.put(
+      "https://onlinebank.arubabank.com/api/v2/general/portfolio",
+      { portfolioId },
+      {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.122 Safari/537.36",
+          Accept: "application/json; charset=utf-8",
+          "Content-Type": "application/json",
+          Cookie: cookie,
+          __requestverificationtoken: token,
+          Referer: "https://onlinebank.arubabank.com/dashboard",
+          Origin: "https://onlinebank.arubabank.com",
+          DNT: "1",
+        },
+      }
+    );
+
+    const data = response.data;
+    if (data.updated) {
+      console.log("✅ Portfolio switched successfully via API.");
+      return { success: true, updated: true };
+    } else {
+      console.warn("⚠️  Portfolio switch response OK but no 'updated' flag.");
+      return { success: true, updated: false };
+    }
+  } catch (err) {
+    if (err.response) {
+      console.error("❌ Switch failed:", err.response.status, err.response.data);
+      return {
+        error: `Status ${err.response.status}`,
+        response: err.response.data,
+      };
+    } else {
+      console.error("❌ Axios error:", err.message);
+      return { error: err.message };
+    }
+  }
+}
+
+export async function getPortfolios(cookie) {
+  const { data } = await client.get("https://onlinebank.arubabank.com/api/v2/general/portfolio", {
+    headers: { Cookie: cookie }, // already decrypted
+  });
+  return data;
+}
+
+export async function getAccountOverview(cookie) {
+  const { data } = await client.get(
+    "https://onlinebank.arubabank.com/api/v2/JSSTBAccounts/getaccountoverview",
+    {
+      headers: { Cookie: cookie }, // already decrypted
+    }
+  );
+  return data;
+}
+
+
+export async function getVerificationToken(cookie) {
+  try {
+    const headers = {
+      Cookie: cookie,
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+      Referer: "https://onlinebank.arubabank.com/",
+    };
+
+    const { data } = await client.get(
+      "https://onlinebank.arubabank.com/transactions/searchanddownload",
+      { headers }
+    );
+
+    const { appStateHtml, inputValue: tokenFromInput } = readVerificationFields(data);
+    if (tokenFromInput) {
+      console.log("✅ Token found in hidden input field:", tokenFromInput);
+      return tokenFromInput;
+    }
+
+    if (!appStateHtml) {
+      throw new Error("❌ __RequestVerificationToken not found in #my-app-state.");
+    }
+
+    const tokenFromState = extractVerificationToken(appStateHtml);
+    if (!tokenFromState) {
+      throw new Error("Bank page did not provide the expected verification token.");
+    }
+    return tokenFromState;
+  } catch (err) {
+    console.error("❌ Error getting verification token:", err.message);
+    throw err;
+  }
+}
+
+
+
+
+router.get("/accountoverview", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const overview = await getAccountOverview(cookie);
+    res.json(overview);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+export async function getTransactions(accountId, cookie, pageNumber = 1) {
+  const { data } = await client.get(
+    `https://onlinebank.arubabank.com/api/v2/transactionoverview/get?accountNumber=${accountId}&pageNumber=${pageNumber}`,
+    {
+      headers: {
+        Cookie: cookie, // ✅ correct
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.122 Safari/537.36",
+        Accept: "application/json",
+      },
+    }
+  );
+  return data;
+}
+
+function extractTransactionOverviewId(transaction) {
+  return (
+    transaction?.overviewId ||
+    transaction?.overviewID ||
+    transaction?.transactionOverviewId ||
+    transaction?.transactionOverviewID ||
+    transaction?.id ||
+    null
+  );
+}
+
+function parseBrowserCookies(cookieHeader) {
+  return cookieHeader
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const separatorIndex = part.indexOf("=");
+      const name = separatorIndex >= 0 ? part.slice(0, separatorIndex).trim() : part;
+      const value = separatorIndex >= 0 ? part.slice(separatorIndex + 1).trim() : "";
+
+      return {
+        name,
+        value,
+        url: "https://onlinebank.arubabank.com",
+      };
+    });
+}
+
+function extractFieldValueFromProofText(text, label, nextLabels) {
+  const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const lookahead = nextLabels
+    .map((nextLabel) => nextLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const pattern = lookahead
+    ? new RegExp(`(?:^|\\n)${escapedLabel}:\\s*([\\s\\S]*?)(?=\\n(?:${lookahead}):|$)`, "i")
+    : new RegExp(`(?:^|\\n)${escapedLabel}:\\s*([\\s\\S]*?)$`, "i");
+  const match = text.match(pattern);
+
+  if (!match) {
+    return null;
+  }
+
+  return match[1].replace(/\s*\n\s*/g, " ").replace(/\s{2,}/g, " ").trim() || null;
+}
+
+function extractProofDetailsFromText(text) {
+  const normalizedText = text.replace(/\r/g, "");
+  const labels = [
+    "Date",
+    "Beneficiary Name",
+    "Beneficiary Account",
+    "Ordering Name",
+    "Ordering Account",
+    "Description",
+    "Type",
+    "Status Description",
+    "Reference Number",
+  ];
+  const details = {};
+
+  labels.forEach((label, index) => {
+    const nextLabels = labels.slice(index + 1);
+    const value = extractFieldValueFromProofText(normalizedText, label, nextLabels);
+    const key = label
+      .replace(/[^a-zA-Z0-9 ]/g, "")
+      .replace(/\s+(.)/g, (_, char) => char.toUpperCase())
+      .replace(/^(.)/, (_, char) => char.toLowerCase());
+    details[key] = value;
+  });
+
+  const amountMatch = normalizedText.match(
+    /PROOF OF PAYMENT\s*([+-−])?\s*([A-Z]{3})\s+((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\s*\d{2})?)\s*(?=Date:)/i
+  );
+  if (amountMatch) {
+    const [, sign, currencyCode, digits] = amountMatch;
+    const magnitude = Number(digits.replace(/[,\s]/g, ""));
+    if (Number.isFinite(magnitude)) {
+      details.amount = sign === "-" || sign === "−" ? -magnitude : magnitude;
+      details.currencyCode = currencyCode.toUpperCase();
+    }
+  }
+  return details;
+}
+
+async function findTransactionMatch(cookie, accountId, matchers, maxPages = 10) {
+  for (let pageNumber = 1; pageNumber <= maxPages; pageNumber += 1) {
+    const data = await getTransactions(accountId, cookie, pageNumber);
+    const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+
+    if (items.length === 0) {
+      return null;
+    }
+
+    const match = items.find((item) =>
+      matchers.some(({ field, value }) => value && item?.[field] === value)
+    );
+
+    if (match) {
+      return { pageNumber, transaction: match };
+    }
+  }
+
+  return null;
+}
+
+async function getTransactionProofPage(cookie, overviewId) {
+  const overviewUrl = `https://onlinebank.arubabank.com/transactions/overview?id=${encodeURIComponent(overviewId)}`;
+  const headers = {
+    Cookie: cookie,
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.122 Safari/537.36",
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+    Referer: "https://onlinebank.arubabank.com/transactions",
+  };
+
+  // Prime the session with the selected transaction before requesting the print view.
+  await client.get(overviewUrl, {
+    headers,
+    responseType: "text",
+  });
+
+  const response = await client.get(
+    "https://onlinebank.arubabank.com/transactions/printstatements",
+    {
+      headers: {
+        ...headers,
+        Referer: overviewUrl,
+      },
+      responseType: "text",
+    }
+  );
+
+  return response.data;
+}
+
+async function extractTransactionProofDetails(cookie, overviewId, reference) {
+  const browser = await chromium.launch({ headless: true });
+
+  try {
+    const context = await browser.newContext({
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.122 Safari/537.36",
+    });
+    await context.setExtraHTTPHeaders({
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+      DNT: "1",
+    });
+    await context.addCookies(parseBrowserCookies(cookie));
+
+    const overviewPage = await context.newPage();
+    const overviewUrl = `https://onlinebank.arubabank.com/transactions/overview?id=${encodeURIComponent(overviewId)}`;
+    await overviewPage.goto(overviewUrl, { waitUntil: "domcontentloaded" });
+    await overviewPage.waitForLoadState("networkidle").catch(() => {});
+
+    const printOption = overviewPage.getByText("Print to PDF", { exact: false }).first();
+    if (reference) {
+      const label = overviewPage.getByText(`Reference number: ${reference}`, { exact: true });
+      const row = overviewPage.getByRole("row").filter({ has: label });
+      const menu = row.getByRole("button");
+      try {
+        await menu.waitFor({ state: "visible", timeout: 10000 });
+      } catch (error) {
+        if (error.name !== "TimeoutError") throw error;
+        return { rawText: "", details: {}, diagnostics: {
+          stage: "transaction-row-not-visible",
+          pagePath: new URL(overviewPage.url()).pathname,
+          visibleRows: await overviewPage.getByRole("row").count(),
+        } };
+      }
+      await menu.click();
+      await printOption.waitFor({ state: "visible", timeout: 5000 });
+    }
+    let printOptionVisible = false;
+
+    try {
+      await printOption.waitFor({ state: "visible", timeout: 3000 });
+      printOptionVisible = true;
+    } catch {
+      const menuTriggerSelectors = [
+        'button:has-text("=")',
+        'a:has-text("=")',
+        '[aria-haspopup="menu"]',
+        '[aria-expanded="false"]',
+      ];
+
+      for (const selector of menuTriggerSelectors) {
+        const trigger = overviewPage.locator(selector).first();
+        if (await trigger.count()) {
+          try {
+            await trigger.click({ timeout: 2000 });
+            await printOption.waitFor({ state: "visible", timeout: 2000 });
+            printOptionVisible = true;
+            break;
+          } catch {
+            // Try the next menu trigger candidate.
+          }
+        }
+      }
+    }
+
+    if (!printOptionVisible) {
+      const overviewText = await overviewPage.evaluate(() => document.body?.innerText || "");
+      const overviewHtml = await overviewPage.content();
+      return {
+        overviewId,
+        details: {},
+        rawText: "",
+        diagnostics: {
+          title: await overviewPage.title(),
+          url: overviewPage.url(),
+          htmlPreview: overviewHtml.slice(0, 4000),
+          textPreview: overviewText.slice(0, 1000),
+          stage: "print-option-not-found",
+        },
+      };
+    }
+
+    const printPageResult = context.waitForEvent("page", { timeout: 10000 })
+      .then((page) => ({ page }), (error) => ({ error }));
+    await printOption.click();
+    const result = await printPageResult;
+    if (result.error) {
+      return {
+        overviewId,
+        details: {},
+        rawText: "",
+        diagnostics: {
+          title: await overviewPage.title(),
+          url: overviewPage.url(),
+          stage: "print-page-not-opened",
+          error: result.error.message,
+        },
+      };
+    }
+    const printPage = result.page;
+    await printPage.waitForLoadState("domcontentloaded");
+    await printPage.waitForLoadState("networkidle").catch(() => {});
+    await printPage.emulateMedia({ media: "print" });
+
+    let proofTextReady = true;
+    try {
+      await printPage.waitForFunction(
+        () => {
+          const text = document.body?.innerText || "";
+          return text.includes("PROOF OF PAYMENT") && text.includes("Reference Number:");
+        },
+        { timeout: 10000 }
+      );
+    } catch {
+      proofTextReady = false;
+    }
+
+    const proofText = await printPage.evaluate(() => document.body?.innerText || "");
+    const html = await printPage.content();
+    const title = await printPage.title();
+    const details = extractProofDetailsFromText(proofText);
+
+    if (!proofTextReady && !proofText.trim()) {
+      return {
+        overviewId,
+        details,
+        rawText: proofText,
+        diagnostics: {
+          title,
+          url: printPage.url(),
+          htmlPreview: html.slice(0, 4000),
+          textPreview: proofText.slice(0, 1000),
+        },
+      };
+    }
+
+    return {
+      overviewId,
+      details,
+      rawText: proofText,
+      diagnostics: {
+        title,
+        url: printPage.url(),
+        htmlPreview: html.slice(0, 4000),
+        textPreview: proofText.slice(0, 1000),
+      },
+    };
+  } finally {
+    await browser.close();
+  }
+}
+
+router.get("/transactions", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid, pageNumber = 1 } = req.query;
+
+    if (!org_uuid || !ab_login_uuid) {
+      return res.status(400).json({ error: "Missing org_uuid or ab_login_uuid" });
+    }
+
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+
+    if (!cookie || !accountId) {
+      return res.status(404).json({ error: "Login details not found or missing accountId" });
+    }
+
+    const txns = await getTransactions(accountId, cookie, pageNumber);
+    res.json(txns);
+  } catch (err) {
+    console.error("❌ Error in /transactions:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/transactionproof", async (req, res) => {
+  try {
+    const {
+      org_uuid,
+      ab_login_uuid,
+      overviewId,
+      transactionDetailRefId,
+      bankMateReferenceNumber,
+      referenceNumber,
+      download,
+    } = req.query;
+
+    if (!org_uuid || !ab_login_uuid) {
+      return res.status(400).json({ error: "Missing org_uuid or ab_login_uuid" });
+    }
+
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+
+    let resolvedOverviewId = overviewId;
+    let matchedTransaction = null;
+
+    if (!resolvedOverviewId) {
+      const match = await findTransactionMatch(cookie, accountId, [
+        { field: "transactionDetailRefId", value: transactionDetailRefId },
+        { field: "bankMateReferenceNumber", value: bankMateReferenceNumber },
+        { field: "referenceNumber", value: referenceNumber },
+      ]);
+
+      if (!match) {
+        return res.status(404).json({
+          error: "Transaction not found",
+          searchedBy: {
+            transactionDetailRefId: transactionDetailRefId || null,
+            bankMateReferenceNumber: bankMateReferenceNumber || null,
+            referenceNumber: referenceNumber || null,
+          },
+        });
+      }
+
+      matchedTransaction = match.transaction;
+      resolvedOverviewId = extractTransactionOverviewId(matchedTransaction);
+
+      if (!resolvedOverviewId) {
+        return res.status(422).json({
+          error: "Matched transaction, but no overviewId was present in the transaction response.",
+          pageNumber: match.pageNumber,
+          matchedTransaction,
+        });
+      }
+    }
+
+    const html = await getTransactionProofPage(cookie, resolvedOverviewId);
+
+    if (download === "1" || download === "true") {
+      res.setHeader("Content-Disposition", `attachment; filename="transaction-proof-${resolvedOverviewId}.html"`);
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    if (matchedTransaction) {
+      res.setHeader("X-Transaction-Match", "resolved-from-transaction-list");
+    }
+    res.type("html").send(html);
+  } catch (err) {
+    console.error("❌ Error in /transactionproof:", err.message);
+
+    if (err.response?.data && typeof err.response.data === "string") {
+      res.status(500).json({
+        error: "Failed to fetch transaction proof page",
+        preview: err.response.data.slice(0, 300),
+      });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
+  }
+});
+
+let localProofSession;
+let localProofBusy = false;
+
+async function findLocalTransactionMenu(page, reference) {
+  const rowCandidates = [
+    page.getByRole("row").filter({ hasText: reference }).first(),
+    page.locator("tr").filter({ hasText: reference }).first(),
+  ];
+
+  for (const row of rowCandidates) {
+    if (await row.count()) {
+      const menu = row.getByRole("button").last();
+      if (await menu.count()) return menu;
+    }
+  }
+
+  // Aruba Bank sometimes renders history entries as cards instead of ARIA rows.
+  // Start at the reference text and choose the nearest ancestor containing a button.
+  const referenceText = page.getByText(reference, { exact: true }).first();
+  if (await referenceText.count()) {
+    const container = referenceText.locator("xpath=ancestor::*[.//button][1]");
+    const menu = container.getByRole("button").last();
+    if (await menu.count()) return menu;
+  }
+
+  return null;
+}
+
+async function handleLocalPaymentProof(res, orgUuid, loginUuid, reference) {
+  if (typeof reference !== "string" || !/^\d{8}-\d+-\d+$/.test(reference)) {
+    return res.status(400).json({ error: "A bankMateReferenceNumber is required in local browser mode." });
+  }
+  if (localProofBusy) {
+    return res.status(409).json({ error: "A browser proof request is already in progress." });
+  }
+
+  localProofBusy = true;
+  const bank = "https://onlinebank.arubabank.com";
+  const owner = JSON.stringify([orgUuid, loginUuid]);
+  const signInRequired = () => res.status(409).json({
+    code: "BANK_BROWSER_SIGN_IN_REQUIRED",
+    message: "Sign in in the local bank window, open the account history, then retry this request.",
+  });
+  let proof;
+  let stage = "open-transaction-row";
+  try {
+    if (localProofSession?.browser.isConnected() && localProofSession.owner !== owner) {
+      return res.status(409).json({ error: "Close the active proof browser before switching logins." });
+    }
+    if (!localProofSession?.browser.isConnected() || localProofSession.page.isClosed()) {
+      await localProofSession?.browser.close();
+      const browser = await chromium.launch({ headless: false });
+      try {
+        const page = await browser.newPage();
+        await page.goto(bank, { waitUntil: "domcontentloaded" });
+        localProofSession = { browser, page, owner };
+      } catch (error) {
+        await browser.close();
+        throw error;
+      }
+      return signInRequired();
+    }
+
+    const { page } = localProofSession;
+    const url = new URL(page.url());
+    if (url.origin !== bank || url.pathname !== "/transactions/overview") {
+      return signInRequired();
+    }
+
+    await page.bringToFront();
+    const menu = await findLocalTransactionMenu(page, reference);
+    if (!menu) {
+      return res.status(404).json({
+        code: "BANK_TRANSACTION_NOT_VISIBLE",
+        error: "The requested transaction is not visible in the open account history.",
+        bankMateReferenceNumber: reference,
+        pagePath: url.pathname,
+      });
+    }
+    await menu.waitFor({ state: "visible", timeout: 10000 });
+    const printOption = page.getByText("Print to PDF", { exact: true }).filter({ visible: true });
+    stage = "open-print-menu";
+    if (await printOption.isVisible()) {
+      await page.keyboard.press("Escape");
+      await printOption.waitFor({ state: "hidden", timeout: 5000 }).catch(() => {});
+    }
+    await menu.click({ timeout: 5000 });
+    await printOption.waitFor({ state: "visible", timeout: 5000 });
+    const popupResult = page.waitForEvent("popup", { timeout: 15000 })
+      .then((popup) => ({ popup }), (error) => ({ error }));
+    stage = "click-print-option";
+    let result;
+    try {
+      await printOption.click({ timeout: 1500 });
+    } catch (error) {
+      // A successful click can detach the menu option before Playwright reports
+      // completion. Prefer an already-opened popup over retrying the vanished item.
+      result = await Promise.race([
+        popupResult,
+        page.waitForTimeout(750).then(() => null),
+      ]);
+      if (result?.popup) {
+        // Continue below with the popup produced by the first click.
+      } else {
+        if (!(await printOption.isVisible())) {
+          await menu.click({ timeout: 5000 });
+        }
+        const livePrintOption = page.getByText("Print to PDF", { exact: true }).filter({ visible: true }).first();
+        await livePrintOption.waitFor({ state: "visible", timeout: 5000 });
+        // Invoke the verified option directly. This bypasses the bank's
+        // transparent transition layer and its browser hit-testing entirely.
+        await livePrintOption.evaluate((element) => element.click());
+      }
+    }
+    stage = "wait-for-proof-popup";
+    result ??= await popupResult;
+    if (result.error) throw result.error;
+    proof = result.popup;
+    stage = "verify-proof-reference";
+    const statement = proof.getByText("PROOF OF PAYMENT", { exact: true });
+    const bankError = proof.getByText("We are having problems displaying this page.", { exact: true });
+    await statement.or(bankError).first().waitFor({ timeout: 15000 });
+    const proofUrl = new URL(proof.url());
+    if (proofUrl.origin === bank && proofUrl.pathname.toLowerCase() === "/error.html") {
+      return res.status(502).json({
+        code: "BANK_PRINT_PAGE_ERROR",
+        error: "Aruba Bank could not display the payment proof.",
+      });
+    }
+    if (proofUrl.origin !== bank || proofUrl.pathname !== "/transactions/printstatements") {
+      return res.status(502).json({ error: "The bank opened an unexpected page instead of the payment proof." });
+    }
+    await proof.getByText(reference, { exact: true }).waitFor({ timeout: 10000 });
+    const details = extractProofDetailsFromText(await proof.locator("body").innerText());
+    if (details.referenceNumber !== reference) {
+      return res.status(422).json({ error: "The proof did not match the requested reference." });
+    }
+    return res.json({ bankMateReferenceNumber: reference, ...details });
+  } catch (error) {
+    if (error.name === "TimeoutError") {
+      const clickBlockedBy = stage === "click-print-option"
+        ? [
+          [/intercepts pointer events/i, "another-element"],
+          [/element is not enabled/i, "disabled-option"],
+          [/element is not stable/i, "moving-option"],
+          [/outside of the viewport/i, "offscreen-option"],
+          [/element is not visible/i, "hidden-option"],
+        ].find(([pattern]) => pattern.test(error.message))?.[1] ?? "unknown"
+        : undefined;
+      return res.status(422).json({
+        error: "Could not open the payment proof.",
+        stage,
+        clickBlockedBy,
+        browserError: error.message.split("\n")[0],
+      });
+    }
+    throw error;
+  } finally {
+    await proof?.close().catch(() => {});
+    localProofBusy = false;
+  }
+}
+
+router.get("/transactionproof/details", async (req, res) => {
+  try {
+    const {
+      org_uuid,
+      ab_login_uuid,
+      overviewId,
+      transactionDetailRefId,
+      bankMateReferenceNumber,
+      referenceNumber,
+    } = req.query;
+
+    if (!org_uuid || !ab_login_uuid) {
+      return res.status(400).json({ error: "Missing org_uuid or ab_login_uuid" });
+    }
+
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+
+    if (process.env.AB_PROOF_BROWSER === "1") {
+      return await handleLocalPaymentProof(res, org_uuid, ab_login_uuid, bankMateReferenceNumber);
+    }
+
+    let resolvedOverviewId = overviewId;
+    let matchedTransaction = null;
+
+    if (!resolvedOverviewId) {
+      const match = await findTransactionMatch(cookie, accountId, [
+        { field: "transactionDetailRefId", value: transactionDetailRefId },
+        { field: "bankMateReferenceNumber", value: bankMateReferenceNumber },
+        { field: "referenceNumber", value: referenceNumber },
+      ]);
+
+      if (!match) {
+        return res.status(404).json({
+          error: "Transaction not found",
+          searchedBy: {
+            transactionDetailRefId: transactionDetailRefId || null,
+            bankMateReferenceNumber: bankMateReferenceNumber || null,
+            referenceNumber: referenceNumber || null,
+          },
+        });
+      }
+
+      matchedTransaction = match.transaction;
+      resolvedOverviewId = extractTransactionOverviewId(matchedTransaction);
+
+      if (!resolvedOverviewId && !matchedTransaction.bankMateReferenceNumber) {
+        return res.status(422).json({
+          error: "Matched transaction, but no overviewId was present in the transaction response.",
+          pageNumber: match.pageNumber,
+          matchedTransaction,
+        });
+      }
+    }
+
+    const rowReference = matchedTransaction?.bankMateReferenceNumber || bankMateReferenceNumber;
+    const proof = await extractTransactionProofDetails(
+      cookie,
+      overviewId || (rowReference ? accountId : resolvedOverviewId),
+      rowReference
+    );
+
+    if (!proof.rawText?.trim()) {
+      return res.status(422).json({
+        error: "The bank browser did not render the requested payment proof.",
+        overviewId: resolvedOverviewId,
+        matchedTransaction,
+        diagnostics: proof.diagnostics,
+      });
+    }
+    if (rowReference && !proof.rawText.split(/\s+/).includes(rowReference)) {
+      return res.status(422).json({ error: "The proof page did not contain the matched transaction reference." });
+    }
+
+    res.json({
+      overviewId: resolvedOverviewId,
+      matchedTransaction,
+      details: proof.details,
+      rawText: proof.rawText,
+      diagnostics: proof.diagnostics,
+    });
+  } catch (err) {
+    console.error("❌ Error in /transactionproof/details:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/verificationtoken", async (_, res) => {
+  try {
+    const token = await getVerificationToken();
+    res.json({ token });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/portfolio", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const data = await getPortfolios(cookie);
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
+
+
+function maybeDecrypt(value) {
+  if (typeof value !== "string") return value;
+  if (value.startsWith("shell#lang=") || value.includes(";")) return value; // likely already plaintext
+  return decrypt(value);
+}
+
+router.post("/portfolio", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const { portfolioId } = req.body;
+
+    if (!org_uuid || !ab_login_uuid || !portfolioId) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    // 🔐 Decrypted cookie and token already returned
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    // ✅ 2️⃣ Get a fresh token using the current cookie
+    const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+    };
+
+    const response = await axios.put(
+      "https://onlinebank.arubabank.com/api/v2/general/portfolio",
+      { portfolioId },
+      { headers }
+    );
+
+    if (response.data?.updated) {
+      res.json({ message: "Portfolio switched successfully.", updated: true });
+    } else {
+      res.json({ message: "Portfolio switch called but not confirmed updated.", updated: false });
+    }
+  } catch (err) {
+    console.error("❌ Error in /portfolio:", err.message);
+
+    if (err.response?.data) {
+      res.status(500).json({ error: "Switch failed", detail: err.response.data });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
+  }
+});
+
+
+const transferHandler = async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const transferPayload = req.body;
+
+    if (!org_uuid || !ab_login_uuid || !transferPayload) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    // 🔐 Get decrypted cookie and token
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+
+    // 🔄 Get fresh request verification token using cookie
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+      Referer: "https://onlinebank.arubabank.com/transfers/internal",
+      Origin: "https://onlinebank.arubabank.com",
+    };
+
+    const response = await axios.post(
+      "https://onlinebank.arubabank.com/api/v2/transfers/submit",
+      transferPayload,
+      { headers }
+    );
+
+    res.json({ message: "Transfer submitted successfully.", response: response.data });
+  } catch (err) {
+    console.error("❌ Error in /transfer:", err.message);
+
+    if (err.response?.data) {
+      res.status(500).json({ error: "Transfer failed", detail: err.response.data });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
+  }
+};
+
+router.post("/transfer", transferHandler);
+router.post("/transaction", transferHandler);
+
+router.post("/searchtransactions", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const { startDate, endDate } = req.body;
+
+    if (!org_uuid || !ab_login_uuid || !startDate || !endDate) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    // 1️⃣ Get login info (includes encrypted accountId and session cookie)
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+
+    // ✅ 2️⃣ Get a fresh token using the current cookie
+    const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "Content-Type": "application/json",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+    };
+
+    // 4️⃣ Prepare payload
+    const payload = {
+      accountNumber: accountId,
+      startDate,
+      endDate,
+      counterpartyName: "",
+      minAmount: { amount: null, currencyCode: "AWG" },
+      maxAmount: { amount: null, currencyCode: "AWG" },
+      transactionCode: "",
+      transactionType: "0",
+      description: "",
+      cursor: 0,
+    };
+
+    // 5️⃣ Send transaction search request
+    const result = await client.post(
+      "https://onlinebank.arubabank.com/api/v2/transactionsearch/transactions",
+      payload,
+      { headers }
+    );
+
+    res.json(result.data);
+  } catch (err) {
+    if (err.response && err.response.data && typeof err.response.data === "string") {
+      return res.status(500).json({
+        error: "Expected JSON, but received HTML",
+        preview: err.response.data.slice(0, 300),
+      });
+    }
+
+    console.error("❌ Error in /searchtransactions:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+
+router.post("/calculatebbo", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const { startDate, endDate } = req.body;
+
+    if (!org_uuid || !ab_login_uuid || !startDate || !endDate) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    // Get login info
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+    };
+
+    const payload = {
+      accountNumber: accountId,
+      startDate,
+      endDate,
+      counterpartyName: "",
+      minAmount: { amount: null, currencyCode: "AWG" },
+      maxAmount: { amount: null, currencyCode: "AWG" },
+      transactionCode: "",
+      transactionType: "2", // Credit only
+      description: "",
+      cursor: 0,
+    };
+
+    const result = await client.post(
+      "https://onlinebank.arubabank.com/api/v2/transactionsearch/transactions",
+      payload,
+      { headers }
+    );
+
+    const transactions = result.data?.items || [];
+
+    // Filter out reversed credit card entries
+    const filtered = transactions.filter((tx) => {
+      return !/REV \d{8}/.test(tx.description);
+    });
+
+    // Sum credits
+    const totalRaw = filtered.reduce((sum, tx) => {
+      const amt = tx.amountCurrency?.amount;
+      return typeof amt === "number" ? sum + amt : sum;
+    }, 0);
+
+    const total = Math.round(totalRaw);
+    const bbo_bavp = +(total * 0.04).toFixed(2);
+    const bazv = +(total * 0.03).toFixed(2);
+    const total_due = bbo_bavp + bazv;
+    function formatDateMMDDYYYY(dateStr) {
+      const d = new Date(dateStr);
+      const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(d.getUTCDate()).padStart(2, "0");
+      const yyyy = d.getUTCFullYear();
+      return `${mm}-${dd}-${yyyy}`;
+    }
+    const period = `${formatDateMMDDYYYY(startDate)} - ${formatDateMMDDYYYY(endDate)}`;
+    res.json({
+      total_raw: totalRaw.toFixed(2),
+      total_rounded: total,
+      bbo_bavp,
+      bazv,
+      total_due,
+      period,
+    });
+  } catch (err) {
+    if (err.response?.data && typeof err.response.data === "string") {
+      return res.status(500).json({
+        error: "Expected JSON, but received HTML",
+        preview: err.response.data.slice(0, 300),
+      });
+    }
+
+    console.error("❌ Error in /calculatebbo:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/beneficiaries", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+
+    if (!org_uuid || !ab_login_uuid) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    // 🔐 Decrypt cookie and token from login details
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+    };
+
+    const response = await client.get(
+      "https://onlinebank.arubabank.com/api/v2/transfers/toaccounts/beneficiaries",
+      { headers }
+    );
+
+    res.json(response.data);
+  } catch (err) {
+    console.error("❌ Error in /beneficiaries:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/banksbycountry", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+
+    if (!org_uuid || !ab_login_uuid) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+    };
+
+    const result = await axios.get(
+      "https://onlinebank.arubabank.com/api/v2/transfers/getBanksByCountry",
+      { headers }
+    );
+
+    res.json(result.data);
+  } catch (err) {
+    console.error("❌ Error in /banksbycountry:", err.message);
+
+    if (err.response?.data) {
+      res.status(500).json({ error: "Failed to fetch banks", detail: err.response.data });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
+  }
+});
+
+router.get("/billpayee", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid, accountId } = req.query;
+
+    if (!org_uuid || !ab_login_uuid || !accountId) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      DNT: "1",
+    };
+
+    const result = await axios.get(
+      `https://onlinebank.arubabank.com/api/v2/transfers/billpayee?accountId=${encodeURIComponent(accountId)}`,
+      { headers }
+    );
+
+    res.json(result.data);
+  } catch (err) {
+    console.error("❌ Error in /billpayee:", err.message);
+
+    if (err.response?.data) {
+      res.status(500).json({ error: "Failed to fetch bill payee details", detail: err.response.data });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
+  }
+});
+
+
+router.post("/transferbbo", async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+    const { amount, persoonsnummer, periode, betalingskenmerk } = req.body;
+
+    if (!org_uuid || !ab_login_uuid || !amount || !persoonsnummer || !periode || !betalingskenmerk) {
+      return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      Referer: "https://onlinebank.arubabank.com/transfers",
+      Origin: "https://onlinebank.arubabank.com",
+      DNT: "1"
+    };
+
+    const billPayeeFieldsValue = `${persoonsnummer}-${periode}-${betalingskenmerk}`;
+
+    const extensionData = JSON.stringify([
+      {
+        id: "28279",
+        attributeId: "ea2b829c-3477-4433-8741-7e64dfde7939",
+        billPayeeId: "2df04f6e-b346-42fe-92fd-4ebf1871aa1a",
+        name: "28279_1",
+        displayName: "Persoonsnummer",
+        sample: "50001234",
+        instructions: "^[0-9]{1,8}$",
+        type: "-",
+        value: persoonsnummer,
+      },
+      {
+        id: "28279",
+        attributeId: "ac45572e-6bc8-4c14-ad2d-d87acc6e756f",
+        billPayeeId: "2df04f6e-b346-42fe-92fd-4ebf1871aa1a",
+        name: "28279_2",
+        displayName: "Periode",
+        sample: "YY/MM (17/01)",
+        instructions: "^\\d{2}\/(0[1-9]|1[0-2])$",
+        type: "-",
+        value: periode,
+      },
+      {
+        id: "28279",
+        attributeId: "dbe3888c-4728-410d-9850-3371769b7fdd",
+        billPayeeId: "2df04f6e-b346-42fe-92fd-4ebf1871aa1a",
+        name: "28279_3",
+        displayName: "Betalingskenmerk",
+        sample: "max 15 digits",
+        instructions: "^[0-9]{1,15}$",
+        type: null,
+        value: betalingskenmerk,
+      }
+    ]);
+
+    const payload = {
+      beneficiaryAccountNumber: "1514017",
+      beneficiaryName: "DIMP BBO",
+      paymentReference: null,
+      bicCode: "ARUBAWAX",
+      beneficiaryBankCountry: "AW",
+      transferRequestType: 3,
+      billPayeeFieldsValue,
+      addressType: "BillPayee",
+      extensionData,
+      description: billPayeeFieldsValue,
+      amount,
+      currency: "AWG",
+      accountFrom: "6028380190",
+      paymentDate: new Date().toISOString(),
+      orderRef: null,
+      editId: null,
+      pageType: "Payments",
+      tZ: 240,
+      isRecurringPayment: false,
+      recurringPaymentPeriod: null,
+      term: "1",
+      recurringTimes: null,
+      endDate: null,
+      saveBeneficiaryAddress: false
+    };
+
+    const response = await axios.post(
+      "https://onlinebank.arubabank.com/api/v2/transfers/submit",
+      payload,
+      { headers }
+    );
+
+    if (response.data?.callIsSuccess) {
+      res.json({ message: "✅ Transfer submitted successfully.", result: response.data });
+    } else {
+      res.status(500).json({ error: "Transfer failed.", detail: response.data });
+    }
+  } catch (err) {
+    console.error("❌ Error in /transferbbo:", err.message);
+    if (err.response?.data) {
+      res.status(500).json({ error: "Transfer failed.", detail: err.response.data });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
+  }
+});
+
+
+router.post("/extractbboinfo", upload.single("file"), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: "No file uploaded." });
+    }
+
+    const data = await pdfParse(req.file.buffer);
+    const text = data.text;
+
+    console.log("📝 PDF Text Preview:\n", text.slice(0, 1000));
+
+    const persoonsnummerMatch = text.match(/Persoonsnummer[:\s]+(\d{6,10})/i);
+
+    const bboMatch = text.match(/Verschuldigde\s+BBO\/?BAVP\s+Betalingskenmerk\s+(\d+):\s*([\d,.]+)/i) ||
+                     text.match(/Verschuldigde\s+BBO\/?BAVPBetalingskenmerk\s*(\d+):\s*([\d,.]+)/i);
+
+    const bazvMatch = text.match(/Verschuldigde\s+BAZV\s+Betalingskenmerk\s+(\d+):\s*([\d,.]+)/i) ||
+                      text.match(/Verschuldigde\s+BAZVBetalingskenmerk\s*(\d+):\s*([\d,.]+)/i);
+
+    // 🧠 Match periode using both new and old formats
+    const periodeMatch =
+      text.match(/van\s+(\d{2})\s+\w+\.\s+(\d{4})\s+tot\s+(\d{2})\s+\w+\.\s+(\d{4})/i) || // old format
+      text.match(/BBO.*?:\s*(\d{2})\s+(\w+)\.\s+(\d{4})\s*-\s*(\d{2})\s+(\w+)\.\s+(\d{4})/i); // new format
+
+    if (!persoonsnummerMatch || !bboMatch || !bazvMatch || !periodeMatch) {
+      return res.status(422).json({
+        error: "Required fields not found in PDF.",
+        preview: text.slice(0, 1000)
+      });
+    }
+
+    const persoonsnummer = persoonsnummerMatch[1];
+    const bbo_bavp_kenmerk = bboMatch[1];
+    const bbo_bavp = parseFloat(bboMatch[2].replace(",", "."));
+    const bazv_kenmerk = bazvMatch[1];
+    const bazv = parseFloat(bazvMatch[2].replace(",", "."));
+
+    let periode;
+
+    // Normalize period for both formats
+    if (periodeMatch.length === 5) {
+      const year = periodeMatch[2]?.slice(2); // old
+      const month = periodeMatch[1].padStart(2, "0");
+      periode = `${year}/${month}`;
+    } else if (periodeMatch.length === 7) {
+      const year = periodeMatch[3]?.slice(2); // new
+      const monthStr = periodeMatch[2]?.toLowerCase();
+      const monthMap = {
+        jan: "01", feb: "02", mrt: "03", apr: "04",
+        mei: "05", jun: "06", jul: "07", aug: "08",
+        sep: "09", okt: "10", nov: "11", dec: "12"
+      };
+      const month = monthMap[monthStr] || "??";
+      periode = `${year}/${month}`;
+    }
+
+    res.json({
+      persoonsnummer,
+      periode,
+      bbo_bavp_kenmerk,
+      bbo_bavp,
+      bazv_kenmerk,
+      bazv
+    });
+  } catch (err) {
+    console.error("❌ Error extracting PDF:", err.message);
+    res.status(500).json({ error: "Failed to extract BBO info." });
+  }
+});
+
+/////
+
+router.post("/uploadpaybbo", upload.single("file"), async (req, res) => {
+  try {
+    const { org_uuid, ab_login_uuid } = req.query;
+
+    if (!org_uuid || !ab_login_uuid || !req.file) {
+      return res.status(400).json({ error: "Missing required fields or file." });
+    }
+
+    const data = await pdfParse(req.file.buffer);
+    const text = data.text;
+    console.log("📄 UploadPayBBO Text Preview:\n", text.slice(0, 1000));
+
+    const persoonsnummerMatch = text.match(/Persoonsnummer[:\s]+(\d{6,10})/i);
+    const bboMatch = text.match(/Verschuldigde\s+BBO\/?BAVP\s+Betalingskenmerk\s+(\d+):\s*([\d,.]+)/i) ||
+                     text.match(/Verschuldigde\s+BBO\/?BAVPBetalingskenmerk\s*(\d+):\s*([\d,.]+)/i);
+
+    const periodeMatch =
+      text.match(/van\s+(\d{2})\s+\w+\.\s+(\d{4})\s+tot\s+(\d{2})\s+\w+\.\s+(\d{4})/i) ||
+      text.match(/BBO.*?:\s*(\d{2})\s+(\w+)\.\s+(\d{4})\s*-\s*(\d{2})\s+(\w+)\.\s+(\d{4})/i);
+
+    if (!persoonsnummerMatch || !bboMatch || !periodeMatch) {
+      return res.status(422).json({ error: "Required fields not found in PDF.", preview: text.slice(0, 1000) });
+    }
+
+    const persoonsnummer = persoonsnummerMatch[1];
+    const betalingskenmerk = bboMatch[1];
+    const amount = parseFloat(bboMatch[2].replace(",", "."));
+
+    let periode;
+    if (periodeMatch.length === 5) {
+      const year = periodeMatch[2]?.slice(2);
+      const month = periodeMatch[1].padStart(2, "0");
+      periode = `${year}/${month}`;
+    } else if (periodeMatch.length === 7) {
+      const year = periodeMatch[3]?.slice(2);
+      const monthMap = {
+        jan: "01", feb: "02", mrt: "03", apr: "04",
+        mei: "05", jun: "06", jul: "07", aug: "08",
+        sep: "09", okt: "10", nov: "11", dec: "12"
+      };
+      const monthStr = periodeMatch[2]?.toLowerCase();
+      const month = monthMap[monthStr] || "??";
+      periode = `${year}/${month}`;
+    }
+
+    // 🔁 Reuse existing transferbbo logic inline
+    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const freshToken = await getVerificationToken(cookie);
+
+    const headers = {
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      __requestverificationtoken: freshToken,
+      Accept: "application/json, text/plain, */*",
+      "User-Agent":
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      Referer: "https://onlinebank.arubabank.com/transfers",
+      Origin: "https://onlinebank.arubabank.com",
+      DNT: "1"
+    };
+
+    const billPayeeFieldsValue = `${persoonsnummer}-${periode}-${betalingskenmerk}`;
+
+    const extensionData = JSON.stringify([
+      {
+        id: "28279",
+        attributeId: "ea2b829c-3477-4433-8741-7e64dfde7939",
+        billPayeeId: "2df04f6e-b346-42fe-92fd-4ebf1871aa1a",
+        name: "28279_1",
+        displayName: "Persoonsnummer",
+        sample: "50001234",
+        instructions: "^[0-9]{1,8}$",
+        type: "-",
+        value: persoonsnummer,
+      },
+      {
+        id: "28279",
+        attributeId: "ac45572e-6bc8-4c14-ad2d-d87acc6e756f",
+        billPayeeId: "2df04f6e-b346-42fe-92fd-4ebf1871aa1a",
+        name: "28279_2",
+        displayName: "Periode",
+        sample: "YY/MM (17/01)",
+        instructions: "^\\d{2}\\/(0[1-9]|1[0-2])$",
+        type: "-",
+        value: periode,
+      },
+      {
+        id: "28279",
+        attributeId: "dbe3888c-4728-410d-9850-3371769b7fdd",
+        billPayeeId: "2df04f6e-b346-42fe-92fd-4ebf1871aa1a",
+        name: "28279_3",
+        displayName: "Betalingskenmerk",
+        sample: "max 15 digits",
+        instructions: "^[0-9]{1,15}$",
+        type: null,
+        value: betalingskenmerk,
+      }
+    ]);
+
+    const payload = {
+      beneficiaryAccountNumber: "1514017",
+      beneficiaryName: "DIMP BBO",
+      paymentReference: null,
+      bicCode: "ARUBAWAX",
+      beneficiaryBankCountry: "AW",
+      transferRequestType: 3,
+      billPayeeFieldsValue,
+      addressType: "BillPayee",
+      extensionData,
+      description: billPayeeFieldsValue,
+      amount,
+      currency: "AWG",
+      accountFrom: "6028380190",
+      paymentDate: new Date().toISOString(),
+      orderRef: null,
+      editId: null,
+      pageType: "Payments",
+      tZ: 240,
+      isRecurringPayment: false,
+      recurringPaymentPeriod: null,
+      term: "1",
+      recurringTimes: null,
+      endDate: null,
+      saveBeneficiaryAddress: false
+    };
+
+    const response = await axios.post(
+      "https://onlinebank.arubabank.com/api/v2/transfers/submit",
+      payload,
+      { headers }
+    );
+
+    if (response.data?.callIsSuccess) {
+      res.json({ message: "✅ UploadPayBBO transfer complete.", result: response.data });
+    } else {
+      res.status(500).json({ error: "Transfer failed.", detail: response.data });
+    }
+  } catch (err) {
+    console.error("❌ Error in /uploadpaybbo:", err.message);
+    res.status(500).json({ error: "Internal server error.", detail: err.message });
+  }
+});
+
+
+export default router;
+import { extractVerificationToken, readVerificationFields } from "./verificationToken.js";
