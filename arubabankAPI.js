@@ -120,36 +120,14 @@ class ArubaBankAPI {
         },
       });
 
-      // STEP 3: Save encrypted login details to Supabase
-      const allCookies = await this.cookieJarToString();
-      await this.saveLoginDetailsToSupabase(allCookies, hiddenToken, org_uuid, ab_login_uuid);
+      const { data: overview } = await this.client.get(
+        this.getUrl("api/v2/JSSTBAccounts/getaccountoverview")
+      );
+      const accountId = overview?.portfolios?.[0]?.products?.[0]?.accountId;
+      if (!accountId) throw new Error("No account was available after bank login.");
 
-      // ✅ STEP 4: Fetch account overview (we’ll get accountId from here)
-      const overviewUrl = `http://localhost:3000/api/v1/accountoverview`;
-      const overviewRes = await axios.get(overviewUrl, {
-        params: { org_uuid, ab_login_uuid },
-      });
-
-      const portfolios = overviewRes.data?.portfolios || [];
-      if (portfolios.length > 0) {
-        const products = portfolios[0]?.products || [];
-        if (products.length > 0) {
-          const accountId = products[0].accountId;
-
-          // ✅ STEP 5: Save accountId to Supabase
-          const { error: updateErr } = await this.supabase
-            .from("ab_login_details")
-            .update({ accountId })
-            .match({ org_uuid, ab_login_uuid });
-
-          if (updateErr) {
-            console.error("❌ Failed to update accountId:", updateErr.message);
-          } else {
-            console.log(`✅ Saved accountId for ${ab_login_uuid}`);
-          }
-        }
-      }
-
+      const sessionCookies = await this.cookieJarToString();
+      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId);
       return true;
     } catch (error) {
       throw error;
@@ -161,43 +139,18 @@ class ArubaBankAPI {
  * Encrypts the token and cookie before saving.
  * Uses upsert so that if a record exists with the same org_uuid and ab_login_uuid, it is updated.
  */
-async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid) {
-  try {
-    if (!cookies || typeof cookies !== "string") {
-      throw new Error("Missing or invalid cookies before encryption");
-    }
+async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId) {
+    if (!cookies || !token) throw new Error("Bank session credentials are missing.");
 
-    if (!token || typeof token !== "string") {
-      throw new Error("Missing or invalid token before encryption");
-    }
-
-    // Optional: log a preview (slice to keep log small)
-    console.log("🔒 Encrypting cookie preview:", cookies.slice(0, 50));
-    console.log("🔒 Encrypting token preview:", token.slice(0, 50));
-
-    const encryptedCookie = encrypt(cookies);
-    const encryptedToken = encrypt(token);
-
-    const data = {
-      cookie: encryptedCookie,
-      token: encryptedToken,
+    const { error } = await this.supabase.from("ab_login_details").upsert({
+      cookie: encrypt(cookies),
+      token: encrypt(token),
       org_uuid,
       ab_login_uuid,
-    };
+      accountId,
+    }, { onConflict: "org_uuid,ab_login_uuid" });
 
-    const { data: supaData, error } = await this.supabase
-      .from("ab_login_details")
-      .upsert([data], { onConflict: ["org_uuid", "ab_login_uuid"] });
-
-    if (error) {
-      console.error("❌ Error saving to backend:", error.message);
-    } else {
-      console.log(`✅ Encrypted login saved for ${ab_login_uuid}`);
-    }
-    } catch (error) {
-      console.error("❌ Exception while saving encrypted login:", error.message);
-      process.exit(1);
-    }
+    if (error) throw new Error("Could not save the bank session.");
   }
 }
 

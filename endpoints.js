@@ -1,5 +1,4 @@
 import express from "express";
-import { timingSafeEqual } from "node:crypto";
 import axios from "axios";
 import cron from "node-cron";
 import { createClient } from "@supabase/supabase-js";
@@ -40,25 +39,16 @@ const client = wrapper(
 );
 
 router.post("/logout", async (req, res) => {
-  const serviceToken = process.env.AB_LOGOUT_TOKEN;
-  if (!serviceToken) {
-    return res.status(503).json({ error: "Logout is not configured." });
-  }
-
-  const supplied = Buffer.from(req.get("Authorization") || "");
-  const expected = Buffer.from(`Bearer ${serviceToken}`);
-  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
-    return res.status(401).json({ error: "Unauthorized." });
-  }
-
-  const { org_uuid, ab_login_uuid } = req.query;
+  const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
   const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (typeof org_uuid !== "string" || !uuidPattern.test(org_uuid)
-    || typeof ab_login_uuid !== "string" || !uuidPattern.test(ab_login_uuid)) {
+    || (requestedUuid !== undefined && (typeof requestedUuid !== "string" || !uuidPattern.test(requestedUuid)))) {
     return res.status(400).json({ error: "Valid org_uuid and ab_login_uuid are required." });
   }
 
   try {
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    if (!ab_login_uuid) return res.sendStatus(204);
     const connection = { org_uuid, ab_login_uuid };
     const { data: session, error: lookupError } = await supabase
       .from("ab_login_details")
@@ -107,6 +97,14 @@ router.post("/logout", async (req, res) => {
     return res.status(500).json({ error: "Failed to clear session." });
   }
 });
+
+async function resolveBankConnection(orgUuid, connectionUuid) {
+  if (connectionUuid) return connectionUuid;
+  const { data, error } = await supabase.from("ab_login_details")
+    .select("ab_login_uuid").eq("org_uuid", orgUuid).maybeSingle();
+  if (error) throw error;
+  return data?.ab_login_uuid ?? null;
+}
 
 async function getLoginDetails(org_uuid, ab_login_uuid) {
   const { data, error } = await supabase
@@ -237,7 +235,7 @@ export async function getPortfolios(cookie) {
 }
 
 export async function getAccountOverview(cookie) {
-  const { data } = await client.get(
+  const { data } = await axios.get(
     "https://onlinebank.arubabank.com/api/v2/JSSTBAccounts/getaccountoverview",
     {
       headers: { Cookie: cookie }, // already decrypted
@@ -288,12 +286,14 @@ export async function getVerificationToken(cookie) {
 
 router.get("/accountoverview", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid } = req.query;
+    const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
     const overview = await getAccountOverview(cookie);
     res.json(overview);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(502).json({ error: "Could not load the account overview. Sign in to Aruba Bank again if the session expired." });
   }
 });
 

@@ -1,8 +1,10 @@
 // main.js
 import express from "express";
+import { randomUUID } from "node:crypto";
 import ArubaBankAPI from "./arubabankAPI.js";
 import port from "./serverport.js";
 import endpointRoutes from "./endpoints.js";
+import { requireBankAccess } from "./requireBankAccess.js";
 const app = express();
 
 
@@ -10,26 +12,30 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.get("/health", (_request, response) => response.json({ status: "ok" }));
+app.use("/api", requireBankAccess);
 app.use("/api/v1", endpointRoutes);
 // POST endpoints at /api/login and /api/v1/login
 // Expects a JSON body with username, password, org_uuid, and ab_login_uuid.
 const loginHandler = async (req, res) => {
   const { username, password, org_uuid, ab_login_uuid } = req.body;
 
-  if (!username || !password || !org_uuid || !ab_login_uuid) {
+  if (typeof username !== "string" || !username.trim() || typeof password !== "string" || !password) {
     return res.status(400).json({
-      error: "Missing required parameters. Please include username, password, org_uuid, and ab_login_uuid in the request body.",
+      error: "Bank username and password or token are required.",
     });
   }
 
   try {
     const api = new ArubaBankAPI();
-    // Pass all four parameters to the login method.
-    const loginResponse = await api.login(username, password, org_uuid, ab_login_uuid);
-    return res.status(200).json({
-      message: "Login successful. Data for sync has been sent to backend.",
-      data: loginResponse.data,
-    });
+    const { data: connection, error } = await api.supabase.from("ab_login_details")
+      .select("ab_login_uuid").eq("org_uuid", org_uuid).maybeSingle();
+    if (error) throw error;
+    const connectionUuid = ab_login_uuid || connection?.ab_login_uuid || randomUUID();
+    if (connection && connection.ab_login_uuid !== connectionUuid) {
+      return res.status(409).json({ error: "This organization already has a bank connection." });
+    }
+    await api.login(username, password, org_uuid, connectionUuid);
+    return res.status(200).json({ ab_login_uuid: connectionUuid });
   } catch (error) {
     if (error.code === "BANK_LOGIN_TOKEN_MISSING") {
       return res.status(502).json({ error: error.message });
