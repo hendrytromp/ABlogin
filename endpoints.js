@@ -1003,11 +1003,15 @@ router.post("/transaction", transferHandler);
 
 router.post("/searchtransactions", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid } = req.query;
+    const { org_uuid, ab_login_uuid, transactionType = "0" } = req.query;
     const { startDate, endDate } = req.body;
 
     if (!org_uuid || !ab_login_uuid || !startDate || !endDate) {
       return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    if (!["0", "1", "2"].includes(transactionType)) {
+      return res.status(400).json({ error: "transactionType must be 0 (all), 1 (debit), or 2 (credit)." });
     }
 
     // 1️⃣ Get login info (includes encrypted accountId and session cookie)
@@ -1036,7 +1040,7 @@ router.post("/searchtransactions", async (req, res) => {
       minAmount: { amount: null, currencyCode: "AWG" },
       maxAmount: { amount: null, currencyCode: "AWG" },
       transactionCode: "",
-      transactionType: "0",
+      transactionType,
       description: "",
       cursor: 0,
     };
