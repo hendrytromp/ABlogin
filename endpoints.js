@@ -1098,10 +1098,10 @@ router.post("/transaction", transferHandler);
 
 router.post("/searchtransactions", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid, transactionType = "0" } = req.query;
-    const { startDate, endDate } = req.body;
+    const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0" } = req.query;
+    const { startDate, endDate, cursor = 0 } = req.body;
 
-    if (!org_uuid || !ab_login_uuid || !startDate || !endDate) {
+    if (!org_uuid || !startDate || !endDate || !Number.isSafeInteger(cursor) || cursor < 0) {
       return res.status(400).json({ error: "Missing required fields." });
     }
 
@@ -1109,7 +1109,8 @@ router.post("/searchtransactions", async (req, res) => {
       return res.status(400).json({ error: "transactionType must be 0 (all), 1 (debit), or 2 (credit)." });
     }
 
-    // 1️⃣ Get login info (includes encrypted accountId and session cookie)
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
 
     // ✅ 2️⃣ Get a fresh token using the current cookie
@@ -1137,7 +1138,7 @@ router.post("/searchtransactions", async (req, res) => {
       transactionCode: "",
       transactionType,
       description: "",
-      cursor: 0,
+      cursor,
     };
 
     // 5️⃣ Send transaction search request
