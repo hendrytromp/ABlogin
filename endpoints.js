@@ -1098,7 +1098,7 @@ router.post("/transaction", transferHandler);
 
 router.post("/searchtransactions", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0" } = req.query;
+    const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0", includeAccount } = req.query;
     const { startDate, endDate, cursor = 0 } = req.body;
 
     if (!org_uuid || !startDate || !endDate || !Number.isSafeInteger(cursor) || cursor < 0) {
@@ -1148,6 +1148,18 @@ router.post("/searchtransactions", async (req, res) => {
       { headers }
     );
 
+    if (includeAccount === "true") {
+      const overview = await getAccountOverview(cookie);
+      const account = (overview?.portfolios || []).flatMap(portfolio => portfolio.products || [])
+        .find(product => String(product.accountId) === String(accountId));
+      const number = String(account?.accountNumber || "").replace(/[\s-]/g, "");
+      const accountNumber = /^\d+$/.test(number) ? number : /^\d+$/.test(String(accountId)) ? String(accountId) : null;
+      return res.json({ ...result.data, feedAccount: {
+        id: accountNumber || String(accountId),
+        name: account?.accountName || account?.displayName || account?.name || "Bank account",
+        lastFour: accountNumber && accountNumber.length >= 4 ? accountNumber.slice(-4) : null,
+      } });
+    }
     res.json(result.data);
   } catch (err) {
     if (err.response && err.response.data && typeof err.response.data === "string") {
