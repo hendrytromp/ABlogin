@@ -157,22 +157,14 @@ cron.schedule("*/4 * * * *", async () => {
         const overview = await getAccountOverview(decryptedCookie);
         const refreshedAccountId = extractPrimaryAccountId(overview);
 
-        if (!refreshedAccountId) {
-          console.warn(`⚠️ No accountId found after refresh for org: ${org_uuid} (${ab_login_uuid})`);
-        } else if (refreshedAccountId !== accountId) {
-          const { error: updateErr } = await supabase
-            .from("ab_login_details")
-            .update({ accountId: refreshedAccountId })
-            .match({ org_uuid, ab_login_uuid });
+        if (!Array.isArray(overview?.portfolios)) throw new Error("Bank returned an invalid account overview.");
 
-          if (updateErr) {
-            console.error(`❌ Failed to update accountId for org: ${org_uuid} (${ab_login_uuid}):`, updateErr.message);
-          } else {
-            console.log(`✅ Updated accountId for org: ${org_uuid} (${ab_login_uuid}) to ${refreshedAccountId}`);
-          }
-        }
-
-        console.log(`🔄 Session refreshed for org: ${org_uuid} (${ab_login_uuid}) at ${new Date().toISOString()}`);
+        const update = { last_connection_synced_at: new Date().toISOString() };
+        if (refreshedAccountId && refreshedAccountId !== accountId) update.accountId = refreshedAccountId;
+        const { error: updateErr } = await supabase.from("ab_login_details")
+          .update(update)
+          .match({ org_uuid, ab_login_uuid, cookie, cron_active: true });
+        if (updateErr) throw updateErr;
       } catch (innerErr) {
         console.error(`❌ Refresh failed for org: ${org_uuid} (${ab_login_uuid}):`, innerErr.message);
       }
@@ -295,12 +287,13 @@ router.get("/connection", async (req, res) => {
   const { org_uuid } = req.query;
   try {
     const { data, error } = await supabase.from("ab_login_details")
-      .select("ab_login_uuid, username_encrypted, has_saved_session:cookie")
+      .select("ab_login_uuid, username_encrypted, last_connection_synced_at, has_saved_session:cookie")
       .eq("org_uuid", org_uuid).maybeSingle();
     if (error) throw error;
     return res.json({ connection: data?.username_encrypted ? {
       maskedUsername: maskBankUsername(data.username_encrypted),
       hasSession: Boolean(data.has_saved_session),
+      lastConnectionSyncedAt: data.last_connection_synced_at,
     } : null });
   } catch {
     return res.status(502).json({ error: "Could not load the saved bank connection." });

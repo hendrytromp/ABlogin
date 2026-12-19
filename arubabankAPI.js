@@ -146,6 +146,8 @@ async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accoun
       cookie: encrypt(cookies),
       token: encrypt(token),
       username_encrypted: encrypt(username),
+      cron_active: true,
+      last_connection_synced_at: new Date().toISOString(),
       org_uuid,
       ab_login_uuid,
       accountId,
