@@ -1,6 +1,7 @@
 import express from "express";
 import axios from "axios";
 import cron from "node-cron";
+import { BankFeedSessionExpired, createBankFeedWorker, isBankFeedSessionExpired } from "./bankFeedCron.js";
 import { createClient } from "@supabase/supabase-js";
 import { CookieJar } from "tough-cookie";
 import { wrapper } from "axios-cookiejar-support";
@@ -119,7 +120,8 @@ async function getLoginDetails(org_uuid, ab_login_uuid, { includeUsername = fals
     throw new Error("Failed to retrieve login details");
   }
 
-  if (!data?.cookie || (requireAccount && !data.accountId) || !data?.token) {
+  if (!data?.cookie || !data?.token) throw new BankFeedSessionExpired();
+  if (requireAccount && !data.accountId) {
     throw new Error("Login details not found or missing fields");
   }
 
@@ -220,25 +222,23 @@ export async function switchPortfolioRaw(portfolioId, encryptedCookie) {
   }
 }
 
-export async function getPortfolios(cookie) {
+export async function getPortfolios(cookie, signal) {
   const { data } = await axios.get("https://onlinebank.arubabank.com/api/v2/general/portfolio", {
-    headers: { Cookie: cookie }, // already decrypted
+    headers: { Cookie: cookie }, signal,
   });
   return data;
 }
 
-export async function getAccountOverview(cookie) {
-  const { data } = await axios.get(
+export async function getAccountOverview(cookie, signal) {
+  const response = await axios.get(
     "https://onlinebank.arubabank.com/api/v2/JSSTBAccounts/getaccountoverview",
-    {
-      headers: { Cookie: cookie }, // already decrypted
-    }
+    { headers: { Cookie: cookie }, signal }
   );
-  return data;
+  if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
+  return response.data;
 }
 
-
-export async function getVerificationToken(cookie) {
+export async function getVerificationToken(cookie, signal) {
   try {
     const headers = {
       Cookie: cookie,
@@ -248,14 +248,14 @@ export async function getVerificationToken(cookie) {
       Referer: "https://onlinebank.arubabank.com/",
     };
 
-    const { data } = await client.get(
+    const response = await client.get(
       "https://onlinebank.arubabank.com/transactions/searchanddownload",
-      { headers }
+      { headers, signal }
     );
 
-    const { appStateHtml, inputValue: tokenFromInput } = readVerificationFields(data);
+    if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
+    const { appStateHtml, inputValue: tokenFromInput } = readVerificationFields(response.data);
     if (tokenFromInput) {
-      console.log("✅ Token found in hidden input field:", tokenFromInput);
       return tokenFromInput;
     }
 
@@ -1096,6 +1096,52 @@ const transferHandler = async (req, res) => {
 router.post("/transfer", transferHandler);
 router.post("/transaction", transferHandler);
 
+async function searchBankTransactions({ cookie, accountId, startDate, endDate, transactionType, cursor }) {
+  const signal = AbortSignal.timeout(25000);
+  const verificationToken = await getVerificationToken(cookie, signal);
+  const { data } = await client.post(
+    "https://onlinebank.arubabank.com/api/v2/transactionsearch/transactions",
+    {
+      accountNumber: accountId, startDate, endDate, transactionType, cursor,
+      counterpartyName: "", description: "", transactionCode: "",
+      minAmount: { amount: null, currencyCode: "AWG" }, maxAmount: { amount: null, currencyCode: "AWG" },
+    },
+    {
+      signal,
+      headers: {
+        Cookie: cookie, __requestverificationtoken: verificationToken, Accept: "application/json, text/plain, */*",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+      },
+    },
+  );
+  return data;
+}
+
+async function loadBankFeedAccount({ cookie, accountId }) {
+  const overview = await getAccountOverview(cookie, AbortSignal.timeout(25000));
+  const account = (overview?.portfolios || []).flatMap(portfolio => portfolio.products || [])
+    .find(product => String(product.accountId) === String(accountId));
+  const number = String(account?.accountNumber || "").replace(/[\s-]/g, "");
+  const accountNumber = /^\d+$/.test(number) ? number : /^\d+$/.test(String(accountId)) ? String(accountId) : null;
+  return {
+    id: accountNumber || String(accountId),
+    number: accountNumber,
+    name: account?.accountName || account?.displayName || account?.name || "Bank account",
+    lastFour: accountNumber && accountNumber.length >= 4 ? accountNumber.slice(-4) : null,
+  };
+}
+
+cron.schedule("* * * * *", createBankFeedWorker({
+  supabase,
+  loadConnection: async orgUuid => {
+    const connectionUuid = await resolveBankConnection(orgUuid);
+    if (!connectionUuid) return null;
+    return getLoginDetails(orgUuid, connectionUuid);
+  },
+  loadAccount: loadBankFeedAccount,
+  search: searchBankTransactions,
+}));
+
 router.post("/searchtransactions", async (req, res) => {
   try {
     const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0", includeAccount } = req.query;
@@ -1113,54 +1159,11 @@ router.post("/searchtransactions", async (req, res) => {
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
 
-    // ✅ 2️⃣ Get a fresh token using the current cookie
-    const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
-
-    const headers = {
-      "Content-Type": "application/json",
-      Cookie: cookie,
-      __requestverificationtoken: freshToken,
-      Accept: "application/json, text/plain, */*",
-      "Content-Type": "application/json",
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-      DNT: "1",
-    };
-
-    // 4️⃣ Prepare payload
-    const payload = {
-      accountNumber: accountId,
-      startDate,
-      endDate,
-      counterpartyName: "",
-      minAmount: { amount: null, currencyCode: "AWG" },
-      maxAmount: { amount: null, currencyCode: "AWG" },
-      transactionCode: "",
-      transactionType,
-      description: "",
-      cursor,
-    };
-
-    // 5️⃣ Send transaction search request
-    const result = await client.post(
-      "https://onlinebank.arubabank.com/api/v2/transactionsearch/transactions",
-      payload,
-      { headers }
-    );
-
-    if (includeAccount === "true") {
-      const overview = await getAccountOverview(cookie);
-      const account = (overview?.portfolios || []).flatMap(portfolio => portfolio.products || [])
-        .find(product => String(product.accountId) === String(accountId));
-      const number = String(account?.accountNumber || "").replace(/[\s-]/g, "");
-      const accountNumber = /^\d+$/.test(number) ? number : /^\d+$/.test(String(accountId)) ? String(accountId) : null;
-      return res.json({ ...result.data, feedAccount: {
-        id: accountNumber || String(accountId),
-        name: account?.accountName || account?.displayName || account?.name || "Bank account",
-        lastFour: accountNumber && accountNumber.length >= 4 ? accountNumber.slice(-4) : null,
-      } });
-    }
-    res.json(result.data);
+    const feedAccount = includeAccount === "true" ? await loadBankFeedAccount({ cookie, accountId }) : null;
+    const result = await searchBankTransactions({
+      cookie, accountId: feedAccount?.number ?? accountId, startDate, endDate, transactionType, cursor,
+    });
+    res.json(feedAccount ? { ...result, feedAccount } : result);
   } catch (err) {
     if (err.response && err.response.data && typeof err.response.data === "string") {
       return res.status(500).json({
