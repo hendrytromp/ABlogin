@@ -102,7 +102,7 @@ export function createBankFeedWorker({ supabase, loadConnection, loadAccount, se
         for (let page = 0; ; page += 1) {
           if (page >= 250) throw new FeedError("Bank pagination exceeded the scheduled import limit.");
           const data = await search({
-            ...connection, accountId: account.number ?? connection.accountId, transactionType: "0", cursor,
+            ...connection, transactionType: "0", cursor,
             startDate: start + "T00:00:00.000Z",
             endDate: end + "T23:59:59.000Z",
           });
@@ -135,7 +135,16 @@ export function createBankFeedWorker({ supabase, loadConnection, loadAccount, se
           console.error("Could not send the Aruba Bank session-expired alert. The next scheduled run can retry.");
         }
       } else {
-        errorMessage = error instanceof FeedError ? error.message : "Could not complete the bank import. Check the Aruba Bank connection.";
+        const bankStatus = error?.response?.status;
+        if (!(error instanceof FeedError)) {
+          console.error("Scheduled Aruba Bank request failed.", {
+            status: Number.isInteger(bankStatus) ? bankStatus : undefined,
+            timeout: error?.code === "ERR_CANCELED" || error?.code === "ECONNABORTED",
+          });
+        }
+        errorMessage = error instanceof FeedError ? error.message
+          : Number.isInteger(bankStatus) ? "Aruba Bank rejected the transaction request (HTTP " + bankStatus + ")."
+          : "Could not complete the bank import. Check the Aruba Bank connection.";
       }
     }
     const { error } = await supabase.rpc("finish_aruba_bank_feed_run", { p_run: job.run_uuid, p_error: errorMessage });

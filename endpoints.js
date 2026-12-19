@@ -1161,7 +1161,7 @@ router.post("/searchtransactions", async (req, res) => {
 
     const feedAccount = includeAccount === "true" ? await loadBankFeedAccount({ cookie, accountId }) : null;
     const result = await searchBankTransactions({
-      cookie, accountId: feedAccount?.number ?? accountId, startDate, endDate, transactionType, cursor,
+      cookie, accountId, startDate, endDate, transactionType, cursor,
     });
     res.json(feedAccount ? { ...result, feedAccount } : result);
   } catch (err) {
