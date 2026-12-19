@@ -106,10 +106,10 @@ async function resolveBankConnection(orgUuid, connectionUuid) {
   return data?.ab_login_uuid ?? null;
 }
 
-async function getLoginDetails(org_uuid, ab_login_uuid) {
+async function getLoginDetails(org_uuid, ab_login_uuid, includeUsername = false) {
   const { data, error } = await supabase
     .from("ab_login_details")
-    .select("cookie, accountId, token")
+    .select(includeUsername ? "cookie, accountId, token, username_encrypted" : "cookie, accountId, token")
     .eq("org_uuid", org_uuid)
     .eq("ab_login_uuid", ab_login_uuid)
     .single();
@@ -127,6 +127,7 @@ async function getLoginDetails(org_uuid, ab_login_uuid) {
     cookie: decrypt(data.cookie),
     token: decrypt(data.token),
     accountId: data.accountId,
+    usernameEncrypted: data.username_encrypted,
   };
 }
 
@@ -289,9 +290,16 @@ router.get("/accountoverview", async (req, res) => {
     const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
     const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
-    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const { cookie, usernameEncrypted } = await getLoginDetails(org_uuid, ab_login_uuid, true);
     const overview = await getAccountOverview(cookie);
-    res.json(overview);
+    let maskedUsername = null;
+    if (usernameEncrypted) {
+      const chars = Array.from(decrypt(usernameEncrypted));
+      maskedUsername = chars.length > 2
+        ? chars[0] + "•".repeat(chars.length - 2) + chars.at(-1)
+        : "•".repeat(chars.length);
+    }
+    res.json({ ...overview, maskedUsername });
   } catch (err) {
     res.status(502).json({ error: "Could not load the account overview. Sign in to Aruba Bank again if the session expired." });
   }

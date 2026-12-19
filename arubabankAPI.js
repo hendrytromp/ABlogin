@@ -127,7 +127,7 @@ class ArubaBankAPI {
       if (!accountId) throw new Error("No account was available after bank login.");
 
       const sessionCookies = await this.cookieJarToString();
-      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId);
+      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId, username);
       return true;
     } catch (error) {
       throw error;
@@ -136,15 +136,16 @@ class ArubaBankAPI {
 
 /**
  * Inserts or updates the login details for a specific organization.
- * Encrypts the token and cookie before saving.
+ * Encrypts the username, session token, and cookie before saving.
  * Uses upsert so that if a record exists with the same org_uuid and ab_login_uuid, it is updated.
  */
-async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId) {
+async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId, username) {
     if (!cookies || !token) throw new Error("Bank session credentials are missing.");
 
     const { error } = await this.supabase.from("ab_login_details").upsert({
       cookie: encrypt(cookies),
       token: encrypt(token),
+      username_encrypted: encrypt(username),
       org_uuid,
       ab_login_uuid,
       accountId,
