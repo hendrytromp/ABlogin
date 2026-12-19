@@ -106,7 +106,7 @@ async function resolveBankConnection(orgUuid, connectionUuid) {
   return data?.ab_login_uuid ?? null;
 }
 
-async function getLoginDetails(org_uuid, ab_login_uuid, includeUsername = false) {
+async function getLoginDetails(org_uuid, ab_login_uuid, { includeUsername = false, requireAccount = true } = {}) {
   const { data, error } = await supabase
     .from("ab_login_details")
     .select(includeUsername ? "cookie, accountId, token, username_encrypted" : "cookie, accountId, token")
@@ -119,7 +119,7 @@ async function getLoginDetails(org_uuid, ab_login_uuid, includeUsername = false)
     throw new Error("Failed to retrieve login details");
   }
 
-  if (!data?.cookie || !data?.accountId || !data?.token) {
+  if (!data?.cookie || (requireAccount && !data.accountId) || !data?.token) {
     throw new Error("Login details not found or missing fields");
   }
 
@@ -229,7 +229,7 @@ export async function switchPortfolioRaw(portfolioId, encryptedCookie) {
 }
 
 export async function getPortfolios(cookie) {
-  const { data } = await client.get("https://onlinebank.arubabank.com/api/v2/general/portfolio", {
+  const { data } = await axios.get("https://onlinebank.arubabank.com/api/v2/general/portfolio", {
     headers: { Cookie: cookie }, // already decrypted
   });
   return data;
@@ -312,7 +312,7 @@ router.get("/accountoverview", async (req, res) => {
     const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
     const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
-    const { cookie, usernameEncrypted } = await getLoginDetails(org_uuid, ab_login_uuid, true);
+    const { cookie, usernameEncrypted } = await getLoginDetails(org_uuid, ab_login_uuid, { includeUsername: true, requireAccount: false });
     const overview = await getAccountOverview(cookie);
     res.json({ ...overview, maskedUsername: maskBankUsername(usernameEncrypted) });
   } catch (err) {
@@ -981,8 +981,10 @@ router.get("/verificationtoken", async (_, res) => {
 
 router.get("/portfolio", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid } = req.query;
-    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
     const data = await getPortfolios(cookie);
     res.json(data);
   } catch (err) {
@@ -1001,15 +1003,17 @@ function maybeDecrypt(value) {
 
 router.post("/portfolio", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid } = req.query;
+    const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { portfolioId } = req.body;
 
-    if (!org_uuid || !ab_login_uuid || !portfolioId) {
+    if (typeof portfolioId !== "string" || !portfolioId.trim() || portfolioId.length > 2048) {
       return res.status(400).json({ error: "Missing required fields." });
     }
 
     // 🔐 Decrypted cookie and token already returned
-    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
     // ✅ 2️⃣ Get a fresh token using the current cookie
     const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
     const headers = {
@@ -1030,7 +1034,12 @@ router.post("/portfolio", async (req, res) => {
     );
 
     if (response.data?.updated) {
-      res.json({ message: "Portfolio switched successfully.", updated: true });
+      const overview = await getAccountOverview(cookie);
+      const accountId = extractPrimaryAccountId(overview);
+      const { error } = await supabase.from("ab_login_details")
+        .update({ accountId }).match({ org_uuid, ab_login_uuid });
+      if (error) throw error;
+      res.json({ updated: true });
     } else {
       res.json({ message: "Portfolio switch called but not confirmed updated.", updated: false });
     }
