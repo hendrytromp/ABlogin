@@ -1,6 +1,7 @@
 // main.js
 import express from "express";
 import { randomUUID } from "node:crypto";
+import { decrypt } from "./cryptoHelpers.js";
 import ArubaBankAPI from "./arubabankAPI.js";
 import port from "./serverport.js";
 import endpointRoutes from "./endpoints.js";
@@ -19,7 +20,7 @@ app.use("/api/v1", endpointRoutes);
 const loginHandler = async (req, res) => {
   const { username, password, org_uuid, ab_login_uuid } = req.body;
 
-  if (typeof username !== "string" || !username.trim() || typeof password !== "string" || !password) {
+  if ((username !== undefined && (typeof username !== "string" || !username.trim())) || typeof password !== "string" || !password) {
     return res.status(400).json({
       error: "Bank username and password or token are required.",
     });
@@ -28,13 +29,15 @@ const loginHandler = async (req, res) => {
   try {
     const api = new ArubaBankAPI();
     const { data: connection, error } = await api.supabase.from("ab_login_details")
-      .select("ab_login_uuid").eq("org_uuid", org_uuid).maybeSingle();
+      .select("ab_login_uuid, username_encrypted").eq("org_uuid", org_uuid).maybeSingle();
     if (error) throw error;
     const connectionUuid = ab_login_uuid || connection?.ab_login_uuid || randomUUID();
     if (connection && connection.ab_login_uuid !== connectionUuid) {
       return res.status(409).json({ error: "This organization already has a bank connection." });
     }
-    await api.login(username, password, org_uuid, connectionUuid);
+    const bankUsername = username?.trim() || (connection?.username_encrypted && decrypt(connection.username_encrypted));
+    if (!bankUsername) return res.status(400).json({ error: "Enter a bank username for this connection." });
+    await api.login(bankUsername, password, org_uuid, connectionUuid);
     return res.status(200).json({ ab_login_uuid: connectionUuid });
   } catch (error) {
     if (error.code === "BANK_LOGIN_TOKEN_MISSING") {
