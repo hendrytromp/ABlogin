@@ -1226,11 +1226,15 @@ cron.schedule("* * * * *", createBankFeedWorker({
 
 router.post("/searchtransactions", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0", includeAccount } = req.query;
+    const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0", includeAccount, bankAccountNumber } = req.query;
     const { startDate, endDate, cursor = 0 } = req.body;
 
     if (!org_uuid || !startDate || !endDate || !Number.isSafeInteger(cursor) || cursor < 0) {
       return res.status(400).json({ error: "Missing required fields." });
+    }
+
+    if (bankAccountNumber !== undefined && (typeof bankAccountNumber !== "string" || !/^\d{5,32}$/.test(bankAccountNumber))) {
+      return res.status(400).json({ error: "Select a valid bank account." });
     }
 
     if (!["0", "1", "2"].includes(transactionType)) {
@@ -1239,9 +1243,24 @@ router.post("/searchtransactions", async (req, res) => {
 
     const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
-    const { cookie, accountId } = await getLoginDetails(org_uuid, ab_login_uuid);
-
-    const feedAccount = includeAccount === "true" ? await loadBankFeedAccount({ cookie, accountId }) : null;
+    const { cookie, accountId: savedAccountId } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: !bankAccountNumber });
+    let accountId = savedAccountId;
+    let feedAccount = null;
+    if (bankAccountNumber) {
+      const overview = await getAccountOverview(cookie, AbortSignal.timeout(10000));
+      const product = (overview?.portfolios?.[0]?.products || []).find(item =>
+        String(item.accountNumber ?? "").replace(/[\s-]/g, "") === bankAccountNumber);
+      if (!product?.accountId) {
+        return res.status(409).json({ error: "The selected account is unavailable in the active portfolio." });
+      }
+      accountId = product.accountId;
+      feedAccount = {
+        id: bankAccountNumber, number: bankAccountNumber, lastFour: bankAccountNumber.slice(-4),
+        name: product.accountName || product.displayName || product.name || "Bank account",
+      };
+    } else if (includeAccount === "true") {
+      feedAccount = await loadBankFeedAccount({ cookie, accountId });
+    }
     const result = await searchBankTransactions({
       cookie, accountId, startDate, endDate, transactionType, cursor,
     });
