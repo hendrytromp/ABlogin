@@ -1186,6 +1186,32 @@ function isInternalBeneficiary(payload, accountNumber, beneficiaryName) {
   return false;
 }
 
+function setarBillPayment(billNumber) {
+  const reference = /^(\d{8})-(\d{8,9})$/.exec(billNumber ?? "");
+  if (!reference) return null;
+  const [, customerAccount, invoice] = reference;
+  const billPayeeId = "3a36aa80-47c9-476c-b8e3-a6b26794e7da";
+  return {
+    bicCode: "ARUBAWAX",
+    beneficiaryBankCountry: "AW",
+    transferRequestType: 3,
+    billPayeeFieldsValue: reference[0],
+    addressType: "BillPayee",
+    extensionData: JSON.stringify([
+      {
+        id: "206", attributeId: "d72ab458-7857-4cc9-821f-197c68904aa2", billPayeeId,
+        name: "206_1", displayName: "Account number", sample: "12345678",
+        instructions: "^[0-9]{8}$", type: "-", value: customerAccount,
+      },
+      {
+        id: "206", attributeId: "86ab695c-211c-484a-845f-ea9270e12a36", billPayeeId,
+        name: "206_2", displayName: "Invoice number", sample: "123456789",
+        instructions: "^[0-9]{8,9}$", type: null, value: invoice,
+      },
+    ]),
+  };
+}
+
 router.post("/bills/transaction", async (req, res) => {
   const org = req.query.org_uuid;
   const { billId, source, beneficiaryAccountNumber, amount, description } = req.body ?? {};
@@ -1210,7 +1236,7 @@ router.post("/bills/transaction", async (req, res) => {
     const [session, entitlement, billResult] = await Promise.all([
       userDb.auth.getUser(token),
       userDb.rpc("workspace_procurement_enabled"),
-      userDb.from("bills").select("entity_uuid,supplier_uuid,bill_status,currency_code,balance_due")
+      userDb.from("bills").select("entity_uuid,supplier_uuid,bill_number,bill_status,currency_code,balance_due")
         .eq("org_uuid", org).eq("bill_uuid", billId).maybeSingle(),
     ]);
     const user = session.data.user;
@@ -1239,6 +1265,11 @@ router.post("/bills/transaction", async (req, res) => {
       return res.status(409).json({ error: "Choose a bank source for this entity and a linked beneficiary for the vendor." });
     }
 
+    const isSetar = beneficiaryAccountNumber === "1923135" && /^SETAR$/i.test(beneficiary.beneficiary_name.trim());
+    const billPayee = isSetar ? setarBillPayment(bill.bill_number) : null;
+    if (isSetar && !billPayee) {
+      return res.status(409).json({ error: "Use the SETAR customer account number and invoice number as the bill number." });
+    }
     const { cookie } = await getLoginDetails(org, account.ab_login_uuid, { requireAccount: false });
     const origin = "https://onlinebank.arubabank.com";
     const transferJar = new CookieJar();
@@ -1251,7 +1282,7 @@ router.post("/bills/transaction", async (req, res) => {
     const [selection, overview, beneficiaries] = await Promise.all([
       bank.get(origin + "/api/v2/general/portfolio", { signal }),
       bank.get(origin + "/api/v2/JSSTBAccounts/getaccountoverview", { signal }),
-      bank.get(origin + "/api/v2/transfers/toaccounts/beneficiaries", { signal, headers: { __requestverificationtoken: verification } }),
+      billPayee ? null : bank.get(origin + "/api/v2/transfers/toaccounts/beneficiaries", { signal, headers: { __requestverificationtoken: verification } }),
     ]);
     const active = selection.data?.portfolios?.find(item => item.isSelected === true);
     const products = overview.data?.portfolios?.[0]?.products || [];
@@ -1259,7 +1290,7 @@ router.post("/bills/transaction", async (req, res) => {
       String(item.accountNumber ?? "").replace(/[\s-]/g, "") === source)) {
       return res.status(409).json({ error: "Switch to the source account’s portfolio in AB Connect and try again." });
     }
-    if (!isInternalBeneficiary(beneficiaries.data, beneficiaryAccountNumber, beneficiary.beneficiary_name)) {
+    if (!billPayee && !isInternalBeneficiary(beneficiaries.data, beneficiaryAccountNumber, beneficiary.beneficiary_name)) {
       return res.status(409).json({ error: "Aruba Bank did not verify this recipient as an internal beneficiary in the active portfolio." });
     }
 
@@ -1273,18 +1304,38 @@ router.post("/bills/transaction", async (req, res) => {
 
     const response = await bank.post(origin + "/api/v2/transfers/submit", {
       beneficiaryAccountNumber, beneficiaryName: beneficiary.beneficiary_name,
-      transferRequestType: 1, description: description.trim(), paymentReference: null,
+      transferRequestType: 1, ...billPayee, description: description.trim(), paymentReference: null,
       amount, currency: "AWG", accountFrom: source, paymentDate: new Date().toISOString(),
       orderRef: null, editId: null, pageType: "Payments", tZ: 240,
       isRecurringPayment: false, recurringPaymentPeriod: null, term: "1",
       recurringTimes: null, endDate: null, saveBeneficiaryAddress: false,
     }, {
       signal: AbortSignal.timeout(20000), validateStatus: () => true,
-      headers: { __requestverificationtoken: verification, Referer: origin + "/transfers/internal" },
+      headers: { __requestverificationtoken: verification, Referer: origin + (billPayee ? "/transfers" : "/transfers/internal") },
     });
     bankHttpStatus = response.status;
     bankResponse = responseForBill(response.data);
-    const status = response.status >= 200 && response.status < 300 ? "RESPONSE_RECEIVED" : "OUTCOME_UNKNOWN";
+    const initiated = billPayee && Array.isArray(response.data?.initiatedPayments)
+      ? response.data.initiatedPayments.find(payment =>
+        payment?.status === "BillPayment" && typeof payment.id === "string" && payment.id
+        && payment.accountFrom === source && payment.beneficiaryAccountNumber === beneficiaryAccountNumber
+        && payment.amount?.currencyCode === "AWG" && Number(payment.amount.amount) === amount)
+      : null;
+    if (initiated) {
+      bankResponse = {
+        paymentId: initiated.id,
+        description: initiated.description,
+        bankMateReferenceNumber: initiated.bankMateReferenceNumber || null,
+        numberOfApprovalsRemaining: initiated.numberOfApprovalsRemaining,
+      };
+    } else if (billPayee) {
+      bankResponse = {
+        errorCode: response.data?.errorCode ?? null,
+        errorDescription: response.data?.errorDescription ?? null,
+      };
+    }
+    const received = response.status >= 200 && response.status < 300 && (!billPayee || initiated);
+    const status = received ? "RESPONSE_RECEIVED" : "OUTCOME_UNKNOWN";
     const { error } = await supabase.from("bill_bank_transfer_submissions").update({
       status, bank_http_status: bankHttpStatus, bank_response: bankResponse,
       finished_at: new Date().toISOString(),
