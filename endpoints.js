@@ -130,6 +130,7 @@ async function getLoginDetails(org_uuid, ab_login_uuid, { includeUsername = fals
     token: decrypt(data.token),
     accountId: data.accountId,
     usernameEncrypted: data.username_encrypted,
+    storedCookie: data.cookie,
   };
 }
 
@@ -1015,24 +1016,35 @@ function maybeDecrypt(value) {
 }
 
 async function switchBankPortfolio(cookie, portfolioId) {
-  // ✅ 2️⃣ Get a fresh token using the current cookie
-  const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
-  const headers = {
-    "Content-Type": "application/json",
-    Cookie: cookie,
-    __requestverificationtoken: freshToken,
-    Accept: "application/json, text/plain, */*",
-    "Content-Type": "application/json",
-    "User-Agent":
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-    DNT: "1",
-  };
-  const response = await axios.put(
-    "https://onlinebank.arubabank.com/api/v2/general/portfolio",
-    { portfolioId },
-    { headers }
-  );
-  return response.data?.updated === true;
+  const bankOrigin = "https://onlinebank.arubabank.com";
+  const portfolioUrl = bankOrigin + "/api/v2/general/portfolio";
+  const overviewUrl = bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview";
+  const signal = AbortSignal.timeout(18000);
+  const { portfolios = [] } = await getPortfolios(cookie, signal);
+  const target = portfolios.find(portfolio => portfolio.id === portfolioId);
+  const freshToken = await getVerificationToken(cookie, signal);
+  const jar = new CookieJar();
+  for (const pair of cookie.split(";")) {
+    if (pair.trim()) await jar.setCookie(pair.trim() + "; Path=/; Secure", bankOrigin, { ignoreError: true });
+  }
+  const bank = wrapper(axios.create({ jar, headers: client.defaults.headers }));
+  const response = await bank.put(portfolioUrl, { portfolioId }, {
+    signal,
+    headers: { __requestverificationtoken: freshToken, Accept: "application/json, text/plain, */*" },
+  });
+  if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
+  const [overview, selection] = await Promise.all([
+    bank.get(overviewUrl, { signal, headers: { "Cache-Control": "no-cache" } }),
+    bank.get(portfolioUrl, { signal, headers: { "Cache-Control": "no-cache" } }),
+  ]);
+  if (isBankFeedSessionExpired({ response: overview }) || isBankFeedSessionExpired({ response: selection })) {
+    throw new BankFeedSessionExpired();
+  }
+  const active = selection.data?.portfolios?.find(portfolio => portfolio.isSelected === true);
+  const sameIdentity = target && active && active.name === target.name && active.portfolioType === target.portfolioType
+    && portfolios.filter(portfolio => portfolio.name === target.name && portfolio.portfolioType === target.portfolioType).length === 1;
+  const updated = Boolean(active?.id === portfolioId || sameIdentity);
+  return { updated, overview: overview.data, cookie: await jar.getCookieString(overviewUrl) };
 }
 
 router.post("/portfolio", async (req, res) => {
@@ -1046,16 +1058,18 @@ router.post("/portfolio", async (req, res) => {
       return res.status(400).json({ error: "Missing required fields." });
     }
 
-    // 🔐 Decrypted cookie and token already returned
-    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
+    const { cookie, storedCookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
     const switched = await switchBankPortfolio(cookie, portfolioId);
 
-    if (switched) {
-      const overview = await getAccountOverview(cookie);
-      const accountId = extractPrimaryAccountId(overview);
-      const { error } = await supabase.from("ab_login_details")
-        .update({ accountId }).match({ org_uuid, ab_login_uuid });
+    if (switched.updated) {
+      const accountId = extractPrimaryAccountId(switched.overview);
+      const update = { accountId };
+      if (switched.cookie && switched.cookie !== cookie) update.cookie = encrypt(switched.cookie);
+      const { data, error } = await supabase.from("ab_login_details")
+        .update(update).match({ org_uuid, ab_login_uuid, cookie: storedCookie })
+        .select("ab_login_uuid").maybeSingle();
       if (error) throw error;
+      if (!data) return res.status(409).json({ error: "Bank connection changed during the portfolio switch." });
       res.json({ updated: true });
     } else {
       res.json({ message: "Portfolio switch called but not confirmed updated.", updated: false });
@@ -1179,7 +1193,7 @@ cron.schedule("* * * * *", createBankFeedWorker({
       if (ledgerError || ledgerAccount?.account_uuid !== mapping.account_uuid) {
         throw new FeedError("The mapped ledger account must be an active Bank account.");
       }
-      const { cookie } = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
+      let { cookie } = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
       const overview = await getAccountOverview(cookie, AbortSignal.timeout(25000));
       const portfolios = overview?.portfolios || [];
       const portfolio = portfolios.find(entry => (entry.products || [])
@@ -1189,11 +1203,11 @@ cron.schedule("* * * * *", createBankFeedWorker({
       let product = (portfolio.products || []).find(item => accountNumber(item) === mapping.bank_account_number);
       if (!product?.accountId || portfolio.id !== portfolios[0]?.id) {
         const switched = await switchBankPortfolio(cookie, portfolio.id);
-        const selected = await getAccountOverview(cookie, AbortSignal.timeout(25000));
-        const selectedPortfolio = selected?.portfolios?.[0];
-        if (!switched && selectedPortfolio?.name !== mapping.portfolio_name) {
+        const selectedPortfolio = switched.overview?.portfolios?.[0];
+        if (!switched.updated && selectedPortfolio?.name !== mapping.portfolio_name) {
           throw new FeedError("Could not select the mapped Aruba Bank portfolio.");
         }
+        cookie = switched.cookie || cookie;
         product = (selectedPortfolio?.products || []).find(item => accountNumber(item) === mapping.bank_account_number);
       }
       if (!product?.accountId) throw new FeedError("The mapped Aruba Bank account is unavailable in its portfolio.");
