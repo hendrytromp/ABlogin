@@ -1,7 +1,7 @@
 import express from "express";
 import axios from "axios";
 import cron from "node-cron";
-import { BankFeedSessionExpired, createBankFeedWorker, isBankFeedSessionExpired } from "./bankFeedCron.js";
+import { BankFeedSessionExpired, FeedError, createBankFeedWorker, isBankFeedSessionExpired } from "./bankFeedCron.js";
 import { createClient } from "@supabase/supabase-js";
 import { CookieJar } from "tough-cookie";
 import { wrapper } from "axios-cookiejar-support";
@@ -1014,6 +1014,27 @@ function maybeDecrypt(value) {
   return decrypt(value);
 }
 
+async function switchBankPortfolio(cookie, portfolioId) {
+  // ✅ 2️⃣ Get a fresh token using the current cookie
+  const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
+  const headers = {
+    "Content-Type": "application/json",
+    Cookie: cookie,
+    __requestverificationtoken: freshToken,
+    Accept: "application/json, text/plain, */*",
+    "Content-Type": "application/json",
+    "User-Agent":
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+    DNT: "1",
+  };
+  const response = await axios.put(
+    "https://onlinebank.arubabank.com/api/v2/general/portfolio",
+    { portfolioId },
+    { headers }
+  );
+  return response.data?.updated === true;
+}
+
 router.post("/portfolio", async (req, res) => {
   try {
     const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
@@ -1027,26 +1048,9 @@ router.post("/portfolio", async (req, res) => {
 
     // 🔐 Decrypted cookie and token already returned
     const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
-    // ✅ 2️⃣ Get a fresh token using the current cookie
-    const freshToken = await getVerificationToken(cookie); // ✅ Pass the cookie!
-    const headers = {
-      "Content-Type": "application/json",
-      Cookie: cookie,
-      __requestverificationtoken: freshToken,
-      Accept: "application/json, text/plain, */*",
-      "Content-Type": "application/json",
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-      DNT: "1",
-    };
+    const switched = await switchBankPortfolio(cookie, portfolioId);
 
-    const response = await axios.put(
-      "https://onlinebank.arubabank.com/api/v2/general/portfolio",
-      { portfolioId },
-      { headers }
-    );
-
-    if (response.data?.updated) {
+    if (switched) {
       const overview = await getAccountOverview(cookie);
       const accountId = extractPrimaryAccountId(overview);
       const { error } = await supabase.from("ab_login_details")
@@ -1153,12 +1157,56 @@ async function loadBankFeedAccount({ cookie, accountId }) {
 
 cron.schedule("* * * * *", createBankFeedWorker({
   supabase,
-  loadConnection: async orgUuid => {
+  loadTargets: async function* (orgUuid) {
     const connectionUuid = await resolveBankConnection(orgUuid);
-    if (!connectionUuid) return null;
-    return getLoginDetails(orgUuid, connectionUuid);
+    if (!connectionUuid) throw new BankFeedSessionExpired();
+    const connection = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
+    const { data: mappings, error } = await supabase.from("bank_feed_account_mappings")
+      .select("bank_account_number,portfolio_name,currency,account_uuid")
+      .eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid).order("bank_account_number");
+    if (error) throw new FeedError("Could not load mapped Bank Feed accounts.");
+    if (!mappings.length) {
+      if (!connection.accountId) throw new FeedError("Select an Aruba Bank account to import.");
+      yield { connection, account: await loadBankFeedAccount(connection) };
+      return;
+    }
+
+    const accountNumber = product => String(product.accountNumber || "").replace(/[\s-]/g, "");
+    for (const mapping of mappings) {
+      const { data: ledgerAccount, error: ledgerError } = await supabase.from("bank_feed_linked_accounts")
+        .select("account_uuid").eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid)
+        .eq("bank_account_number", mapping.bank_account_number).maybeSingle();
+      if (ledgerError || ledgerAccount?.account_uuid !== mapping.account_uuid) {
+        throw new FeedError("The mapped ledger account must be an active Bank account.");
+      }
+      const { cookie } = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
+      const overview = await getAccountOverview(cookie, AbortSignal.timeout(25000));
+      const portfolios = overview?.portfolios || [];
+      const portfolio = portfolios.find(entry => (entry.products || [])
+        .some(product => accountNumber(product) === mapping.bank_account_number))
+        || portfolios.find(entry => entry.name === mapping.portfolio_name);
+      if (!portfolio?.id) throw new FeedError("The mapped Aruba Bank portfolio is unavailable.");
+      let product = (portfolio.products || []).find(item => accountNumber(item) === mapping.bank_account_number);
+      if (!product?.accountId || portfolio.id !== portfolios[0]?.id) {
+        const switched = await switchBankPortfolio(cookie, portfolio.id);
+        const selected = await getAccountOverview(cookie, AbortSignal.timeout(25000));
+        const selectedPortfolio = selected?.portfolios?.[0];
+        if (!switched && selectedPortfolio?.name !== mapping.portfolio_name) {
+          throw new FeedError("Could not select the mapped Aruba Bank portfolio.");
+        }
+        product = (selectedPortfolio?.products || []).find(item => accountNumber(item) === mapping.bank_account_number);
+      }
+      if (!product?.accountId) throw new FeedError("The mapped Aruba Bank account is unavailable in its portfolio.");
+      yield {
+        connection: { cookie, accountId: product.accountId },
+        account: {
+          id: mapping.bank_account_number, number: mapping.bank_account_number,
+          name: product.accountName || product.displayName || "Bank account",
+          lastFour: mapping.bank_account_number.slice(-4), currency: mapping.currency,
+        },
+      };
+    }
   },
-  loadAccount: loadBankFeedAccount,
   search: searchBankTransactions,
 }));
 

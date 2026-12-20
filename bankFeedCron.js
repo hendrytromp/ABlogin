@@ -38,7 +38,7 @@ function bankRows(items, accountKey, start, end) {
   });
 }
 
-class FeedError extends Error {}
+export class FeedError extends Error {}
 
 export class BankFeedSessionExpired extends Error {
   constructor() {
@@ -99,47 +99,49 @@ function moveDate(value, days) {
   return date.toISOString().slice(0, 10);
 }
 
-export function createBankFeedWorker({ supabase, loadConnection, loadAccount, search }) {
+export function createBankFeedWorker({ supabase, loadTargets, search }) {
   let running = false;
 
   async function run(job) {
     let errorMessage = null;
     try {
-      const connection = await loadConnection(job.org_uuid);
-      if (!connection) throw new BankFeedSessionExpired();
-      const account = await loadAccount(connection);
-      const accountKey = hash([job.org_uuid, "ARUBA_BANK", account.id]);
-      let start = job.start_date;
-      while (start <= job.end_date) {
-        const possibleEnd = moveDate(start, 30);
-        const end = possibleEnd < job.end_date ? possibleEnd : job.end_date;
-        let cursor = 0;
-        for (let page = 0; ; page += 1) {
-          if (page >= 250) throw new FeedError("Bank pagination exceeded the scheduled import limit.");
-          const data = await search({
-            ...connection, transactionType: "0", cursor,
-            startDate: start + "T00:00:00.000Z",
-            endDate: end + "T23:59:59.000Z",
-          });
-          if (!Array.isArray(data?.items) || data.access === false) {
-            throw new FeedError("Aruba Bank did not return an accessible transaction feed.");
+      for await (const { connection, account } of loadTargets(job.org_uuid)) {
+        const accountKey = hash([job.org_uuid, "ARUBA_BANK", account.id]);
+        let start = job.start_date;
+        while (start <= job.end_date) {
+          const possibleEnd = moveDate(start, 30);
+          const end = possibleEnd < job.end_date ? possibleEnd : job.end_date;
+          let cursor = 0;
+          for (let page = 0; ; page += 1) {
+            if (page >= 250) throw new FeedError("Bank pagination exceeded the scheduled import limit.");
+            const data = await search({
+              ...connection, transactionType: "0", cursor,
+              startDate: start + "T00:00:00.000Z",
+              endDate: end + "T23:59:59.000Z",
+            });
+            if (!Array.isArray(data?.items) || data.access === false) {
+              throw new FeedError("Aruba Bank did not return an accessible transaction feed.");
+            }
+            const rows = bankRows(data.items, accountKey, start, end);
+            if (account.currency && rows.some(row => row.currency !== account.currency)) {
+              throw new FeedError("The mapped bank account returned a different currency.");
+            }
+            const { error } = await supabase.rpc("save_aruba_bank_feed_run_page", {
+              p_run: job.run_uuid, p_account_key: accountKey, p_account_name: text(account.name, 160) || "Bank account",
+              p_account_last_four: account.lastFour, p_account_number: account.number, p_rows: rows, p_skipped: data.items.length - rows.length,
+            });
+            if (error) throw new FeedError("Could not save this page. The schedule may have changed.");
+            const next = data.nextCursor ?? data.cursor;
+            const more = data.hasMoreResults ?? data.hasMore ?? data.hasNextPage;
+            if (more === false || next == null) break;
+            if (!Number.isSafeInteger(next) || next <= cursor) {
+              if (more === true) throw new FeedError("Aruba Bank returned an invalid continuation cursor.");
+              break;
+            }
+            cursor = next;
           }
-          const rows = bankRows(data.items, accountKey, start, end);
-          const { error } = await supabase.rpc("save_aruba_bank_feed_run_page", {
-            p_run: job.run_uuid, p_account_key: accountKey, p_account_name: text(account.name, 160) || "Bank account",
-            p_account_last_four: account.lastFour, p_account_number: account.number, p_rows: rows, p_skipped: data.items.length - rows.length,
-          });
-          if (error) throw new FeedError("Could not save this page. The schedule may have changed.");
-          const next = data.nextCursor ?? data.cursor;
-          const more = data.hasMoreResults ?? data.hasMore ?? data.hasNextPage;
-          if (more === false || next == null) break;
-          if (!Number.isSafeInteger(next) || next <= cursor) {
-            if (more === true) throw new FeedError("Aruba Bank returned an invalid continuation cursor.");
-            break;
-          }
-          cursor = next;
+          start = moveDate(end, 1);
         }
-        start = moveDate(end, 1);
       }
     } catch (error) {
       const sessionExpired = isBankFeedSessionExpired(error);
