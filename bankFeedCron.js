@@ -53,7 +53,7 @@ export function isBankFeedSessionExpired(error) {
   return /(?:^|\/)(?:login|logon|signin)(?:\/|$)/i.test(path);
 }
 
-async function sendSessionAlert(supabase, job) {
+async function sendImportAlert(supabase, job, sessionExpired, bankStatus) {
   const { data: schedule, error: scheduleError } = await supabase.from("bank_feed_schedules")
     .select("session_alert_sent_at").eq("org_uuid", job.org_uuid).eq("active_run_uuid", job.run_uuid)
     .eq("enabled", true).gt("lease_expires_at", new Date().toISOString()).maybeSingle();
@@ -72,10 +72,17 @@ async function sendSessionAlert(supabase, job) {
     body: {
       to, ...(bcc.length ? { bcc } : {}),
       fromName: "Xonix Bank Feed", replyToEmail: to,
-      subject: "Sign in to Aruba Bank to resume Bank Feed imports",
-      html: '<p>The scheduled Bank Feed import paused because the Aruba Bank session ended.</p>'
-        + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> and sign in again. '
-        + 'Imports will resume on the next scheduled run.</p>',
+      subject: sessionExpired
+        ? "Sign in to Aruba Bank to resume Bank Feed imports"
+        : "Scheduled Aruba Bank Feed import failed",
+      html: sessionExpired
+        ? '<p>The scheduled Bank Feed import paused because the Aruba Bank session ended.</p>'
+          + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> and sign in again. '
+          + 'Imports will resume on the next scheduled run.</p>'
+        : '<p>The scheduled Bank Feed import failed'
+          + (Number.isInteger(bankStatus) ? ' (HTTP ' + bankStatus + ')' : '') + '.</p>'
+          + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> '
+          + 'and check the import log for details.</p>',
     },
   });
   if (error || data?.success !== true) throw new Error("Bank Feed email delivery failed.");
@@ -134,15 +141,11 @@ export function createBankFeedWorker({ supabase, loadConnection, loadAccount, se
         start = moveDate(end, 1);
       }
     } catch (error) {
-      if (isBankFeedSessionExpired(error)) {
+      const sessionExpired = isBankFeedSessionExpired(error);
+      const bankStatus = error?.response?.status;
+      if (sessionExpired) {
         errorMessage = new BankFeedSessionExpired().message;
-        try {
-          await sendSessionAlert(supabase, job);
-        } catch {
-          console.error("Could not send the Aruba Bank session-expired alert. The next scheduled run can retry.");
-        }
       } else {
-        const bankStatus = error?.response?.status;
         if (!(error instanceof FeedError)) {
           console.error("Scheduled Aruba Bank request failed.", {
             status: Number.isInteger(bankStatus) ? bankStatus : undefined,
@@ -152,6 +155,11 @@ export function createBankFeedWorker({ supabase, loadConnection, loadAccount, se
         errorMessage = error instanceof FeedError ? error.message
           : Number.isInteger(bankStatus) ? "Aruba Bank rejected the transaction request (HTTP " + bankStatus + ")."
           : "Could not complete the bank import. Check the Aruba Bank connection.";
+      }
+      try {
+        await sendImportAlert(supabase, job, sessionExpired, bankStatus);
+      } catch {
+        console.error("Could not send the Bank Feed failure alert. The next scheduled run can retry.");
       }
     }
     const { error } = await supabase.rpc("finish_aruba_bank_feed_run", { p_run: job.run_uuid, p_error: errorMessage });
