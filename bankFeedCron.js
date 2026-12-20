@@ -105,7 +105,7 @@ export function createBankFeedWorker({ supabase, loadTargets, search }) {
   async function run(job) {
     let errorMessage = null;
     try {
-      for await (const { connection, account } of loadTargets(job.org_uuid)) {
+      for await (const { connection, account } of loadTargets(job.org_uuid, job.source_account_number)) {
         const accountKey = hash([job.org_uuid, "ARUBA_BANK", account.id]);
         let start = job.start_date;
         while (start <= job.end_date) {

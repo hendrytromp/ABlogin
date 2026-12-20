@@ -1171,7 +1171,7 @@ async function loadBankFeedAccount({ cookie, accountId }) {
 
 cron.schedule("* * * * *", createBankFeedWorker({
   supabase,
-  loadTargets: async function* (orgUuid) {
+  loadTargets: async function* (orgUuid, sourceAccountNumber) {
     const connectionUuid = await resolveBankConnection(orgUuid);
     if (!connectionUuid) throw new BankFeedSessionExpired();
     const connection = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
@@ -1179,10 +1179,15 @@ cron.schedule("* * * * *", createBankFeedWorker({
       .select("bank_account_number,portfolio_name,currency,account_uuid")
       .eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid).order("bank_account_number");
     if (error) throw new FeedError("Could not load mapped Bank Feed accounts.");
-    const { data: schedule, error: scheduleError } = await supabase.from("bank_feed_schedules")
-      .select("source_account_numbers").eq("org_uuid", orgUuid).maybeSingle();
-    if (scheduleError) throw new FeedError("Could not load the automatic import accounts.");
-    const selectedNumbers = schedule?.source_account_numbers;
+    let selectedNumbers = sourceAccountNumber ? [sourceAccountNumber] : null;
+    if (!sourceAccountNumber) {
+      let query = supabase.from("bank_feed_schedules")
+        .select("source_account_numbers").eq("org_uuid", orgUuid);
+      if (sourceAccountNumber === null) query = query.eq("source_account_number", "");
+      const { data: schedule, error: scheduleError } = await query.maybeSingle();
+      if (scheduleError) throw new FeedError("Could not load the automatic import accounts.");
+      selectedNumbers = schedule?.source_account_numbers;
+    }
     const sources = Array.isArray(selectedNumbers)
       ? mappings.filter(mapping => selectedNumbers.includes(mapping.bank_account_number))
       : mappings;
