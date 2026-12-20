@@ -1457,35 +1457,72 @@ router.post("/calculatebbo", async (req, res) => {
 
 router.get("/beneficiaries", async (req, res) => {
   try {
-    const { org_uuid, ab_login_uuid } = req.query;
-
-    if (!org_uuid || !ab_login_uuid) {
-      return res.status(400).json({ error: "Missing required fields." });
+    const { org_uuid, ab_login_uuid: requestedUuid, entity_uuid, bank_account_number } = req.query;
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if ((bank_account_number !== undefined && (typeof bank_account_number !== "string" || !/^\d{5,32}$/.test(bank_account_number) || !entity_uuid))
+      || (requestedUuid !== undefined && (typeof requestedUuid !== "string" || !uuid.test(requestedUuid)))
+      || (entity_uuid !== undefined && (typeof entity_uuid !== "string" || !uuid.test(entity_uuid)))) {
+      return res.status(400).json({ error: "Invalid bank connection or entity." });
+    }
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    if (!ab_login_uuid) return res.status(404).json({ error: "Connect Aruba Bank first." });
+    let portfolioName;
+    if (entity_uuid) {
+      const { data, error } = await supabase.from("ab_login_details").select("entity_uuid")
+        .eq("org_uuid", org_uuid).eq("ab_login_uuid", ab_login_uuid).maybeSingle();
+      if (error) return res.status(503).json({ error: "Could not verify the linked entity." });
+      if (data?.entity_uuid !== entity_uuid) {
+        return res.status(403).json({ error: "Aruba Bank is linked to a different entity." });
+      }
     }
 
-    // 🔐 Decrypt cookie and token from login details
-    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid);
-    const freshToken = await getVerificationToken(cookie);
-
-    const headers = {
-      "Content-Type": "application/json",
-      Cookie: cookie,
-      __requestverificationtoken: freshToken,
-      Accept: "application/json, text/plain, */*",
-      "User-Agent":
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-      DNT: "1",
-    };
-
-    const response = await client.get(
-      "https://onlinebank.arubabank.com/api/v2/transfers/toaccounts/beneficiaries",
-      { headers }
-    );
-
+    if (bank_account_number) {
+      const { data, error } = await supabase.from("bank_feed_account_mappings").select("portfolio_name")
+        .eq("org_uuid", org_uuid).eq("ab_login_uuid", ab_login_uuid)
+        .eq("bank_account_number", bank_account_number).maybeSingle();
+      if (error) return res.status(503).json({ error: "Could not verify the source account." });
+      if (!data?.portfolio_name) return res.status(404).json({ error: "This source account is not linked to Aruba Bank." });
+      portfolioName = data.portfolio_name;
+    }
+    const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
+    const bankOrigin = "https://onlinebank.arubabank.com";
+    const beneficiaryJar = new CookieJar();
+    for (const pair of cookie.split(";")) {
+      if (pair.trim()) await beneficiaryJar.setCookie(pair.trim() + "; Path=/; Secure", bankOrigin, { ignoreError: true });
+    }
+    const bank = wrapper(axios.create({ jar: beneficiaryJar, headers: client.defaults.headers }));
+    const signal = AbortSignal.timeout(20000);
+    const freshToken = await getVerificationToken(undefined, signal, bank);
+    async function isSourcePortfolioActive() {
+      const options = { signal, headers: { "Cache-Control": "no-cache" } };
+      const [selection, overview] = await Promise.all([
+        bank.get(bankOrigin + "/api/v2/general/portfolio", options),
+        bank.get(bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview", options),
+      ]);
+      if (isBankFeedSessionExpired({ response: selection }) || isBankFeedSessionExpired({ response: overview })) {
+        throw new BankFeedSessionExpired();
+      }
+      const active = selection.data?.portfolios?.find(item => item.isSelected === true);
+      const products = overview.data?.portfolios?.[0]?.products || [];
+      return active?.name === portfolioName && products.some(item =>
+        String(item.accountNumber ?? "").replace(/[\s-]/g, "") === bank_account_number);
+    }
+    if (portfolioName && !await isSourcePortfolioActive()) {
+      return res.status(409).json({ error: "Switch to the source account’s portfolio in AB Connect, then try again." });
+    }
+    const response = await bank.get(bankOrigin + "/api/v2/transfers/toaccounts/beneficiaries", {
+      signal, headers: { __requestverificationtoken: freshToken, Accept: "application/json, text/plain, */*" },
+    });
+    if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
+    if (portfolioName && !await isSourcePortfolioActive()) {
+      return res.status(409).json({ error: "The active portfolio changed during lookup. Refresh AB Connect and try again." });
+    }
+    if (portfolioName) res.set("X-AB-Connect-Portfolio-Verified", "1");
     res.json(response.data);
-  } catch (err) {
-    console.error("❌ Error in /beneficiaries:", err.message);
-    res.status(500).json({ error: err.message });
+  } catch (error) {
+    if (isBankFeedSessionExpired(error)) return res.status(401).json({ error: "Sign in to Aruba Bank again." });
+    console.error("Aruba Bank beneficiary lookup failed.", { status: error.response?.status });
+    res.status(502).json({ error: "Could not load Aruba Bank beneficiaries." });
   }
 });
 
