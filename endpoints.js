@@ -259,17 +259,17 @@ export async function getAccountOverview(cookie, signal) {
   return response.data;
 }
 
-export async function getVerificationToken(cookie, signal) {
+export async function getVerificationToken(cookie, signal, bankClient = client) {
   try {
     const headers = {
-      Cookie: cookie,
+      ...(cookie ? { Cookie: cookie } : {}),
       "User-Agent":
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
       Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
       Referer: "https://onlinebank.arubabank.com/",
     };
 
-    const response = await client.get(
+    const response = await bankClient.get(
       "https://onlinebank.arubabank.com/transactions/searchanddownload",
       { headers, signal }
     );
@@ -1022,12 +1022,12 @@ async function switchBankPortfolio(cookie, portfolioId, expectedAccountNumber) {
   const signal = AbortSignal.timeout(18000);
   const { portfolios = [] } = await getPortfolios(cookie, signal);
   const target = portfolios.find(portfolio => portfolio.id === portfolioId);
-  const freshToken = await getVerificationToken(cookie, signal);
   const jar = new CookieJar();
   for (const pair of cookie.split(";")) {
     if (pair.trim()) await jar.setCookie(pair.trim() + "; Path=/; Secure", bankOrigin, { ignoreError: true });
   }
   const bank = wrapper(axios.create({ jar, headers: client.defaults.headers }));
+  const freshToken = await getVerificationToken(undefined, signal, bank);
   const response = await bank.put(portfolioUrl, { portfolioId }, {
     signal,
     headers: { __requestverificationtoken: freshToken, Accept: "application/json, text/plain, */*" },
@@ -1158,8 +1158,23 @@ router.post("/transaction", transferHandler);
 
 async function searchBankTransactions({ cookie, accountId, startDate, endDate, transactionType, cursor }) {
   const signal = AbortSignal.timeout(25000);
-  const verificationToken = await getVerificationToken(cookie, signal);
-  const { data } = await client.post(
+  const bankOrigin = "https://onlinebank.arubabank.com";
+  const searchJar = new CookieJar();
+  for (const pair of cookie.split(";")) {
+    if (pair.trim()) await searchJar.setCookie(pair.trim() + "; Path=/; Secure", bankOrigin, { ignoreError: true });
+  }
+  const bank = wrapper(axios.create({ jar: searchJar, headers: client.defaults.headers }));
+  let verificationToken;
+  try {
+    verificationToken = await getVerificationToken(undefined, signal, bank);
+  } catch (error) {
+    if (isBankFeedSessionExpired(error)) throw error;
+    const status = error?.response?.status;
+    throw new FeedError(Number.isInteger(status)
+      ? "Could not load the Aruba Bank transaction verification page (HTTP " + status + ")."
+      : "Could not load the Aruba Bank transaction verification page.");
+  }
+  const response = await bank.post(
     "https://onlinebank.arubabank.com/api/v2/transactionsearch/transactions",
     {
       accountNumber: accountId, startDate, endDate, transactionType, cursor,
@@ -1169,12 +1184,13 @@ async function searchBankTransactions({ cookie, accountId, startDate, endDate, t
     {
       signal,
       headers: {
-        Cookie: cookie, __requestverificationtoken: verificationToken, Accept: "application/json, text/plain, */*",
+        __requestverificationtoken: verificationToken, Accept: "application/json, text/plain, */*",
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
       },
     },
   );
-  return data;
+  if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
+  return response.data;
 }
 
 async function loadBankFeedAccount({ cookie, accountId }) {
