@@ -23,10 +23,17 @@ function bankRows(items, accountKey, start, end) {
     if (!date || date < start || date > end || typeof item?.isDebit !== "boolean"
       || !Number.isFinite(amount) || amount <= 0 || typeof currency !== "string" || !/^[A-Z]{3}$/.test(currency)
       || (!providerId && !reference)) return [];
+    const rawBalance = item.balanceCurrency?.amount;
+    const balance = typeof rawBalance === "number" || (typeof rawBalance === "string" && rawBalance.trim())
+      ? Number(rawBalance) : NaN;
+    const balanceCurrency = item.balanceCurrency?.currencyCode;
+    const validBalance = Number.isFinite(balance) && Math.abs(balance) < 1e16
+      && typeof balanceCurrency === "string" && /^[A-Z]{3}$/.test(balanceCurrency);
     const direction = item.isDebit ? "DEBIT" : "CREDIT";
     const source = providerId || JSON.stringify([reference, date, direction, amount, currency]);
     return [{ source_key: hash([accountKey, source]), direction, transaction_date: date,
-      reference_number: reference || null, description: text(item.description, 2000), amount, currency }];
+      reference_number: reference || null, description: text(item.description, 2000), amount, currency,
+      balance_amount: validBalance ? balance : null, balance_currency: validBalance ? balanceCurrency : null }];
   });
 }
 
