@@ -1179,6 +1179,17 @@ cron.schedule("* * * * *", createBankFeedWorker({
       .select("bank_account_number,portfolio_name,currency,account_uuid")
       .eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid).order("bank_account_number");
     if (error) throw new FeedError("Could not load mapped Bank Feed accounts.");
+    const { data: schedule, error: scheduleError } = await supabase.from("bank_feed_schedules")
+      .select("source_account_numbers").eq("org_uuid", orgUuid).maybeSingle();
+    if (scheduleError) throw new FeedError("Could not load the automatic import accounts.");
+    const selectedNumbers = schedule?.source_account_numbers;
+    const sources = Array.isArray(selectedNumbers)
+      ? mappings.filter(mapping => selectedNumbers.includes(mapping.bank_account_number))
+      : mappings;
+    if (Array.isArray(selectedNumbers) && sources.length !== selectedNumbers.length) {
+      throw new FeedError("A selected automatic import account is no longer linked.");
+    }
+    if (mappings.length && !sources.length) throw new FeedError("Select a linked Bank account in Auto sync settings.");
     if (!mappings.length) {
       if (!connection.accountId) throw new FeedError("Select an Aruba Bank account to import.");
       yield { connection, account: await loadBankFeedAccount(connection) };
@@ -1186,7 +1197,7 @@ cron.schedule("* * * * *", createBankFeedWorker({
     }
 
     const accountNumber = product => String(product.accountNumber || "").replace(/[\s-]/g, "");
-    for (const mapping of mappings) {
+    for (const mapping of sources) {
       const { data: ledgerAccount, error: ledgerError } = await supabase.from("bank_feed_linked_accounts")
         .select("account_uuid").eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid)
         .eq("bank_account_number", mapping.bank_account_number).maybeSingle();
