@@ -1153,6 +1153,157 @@ const transferHandler = async (req, res) => {
   }
 };
 
+function responseForBill(data) {
+  if (typeof data === "string") {
+    const value = data.trim();
+    return /^</.test(value) ? { format: "HTML", message: "The bank returned a non-JSON response." } : { message: value.slice(0, 1500) };
+  }
+  const invalid = /token|cookie|password|passcode|otp|secret|challenge|authorization/i;
+  const truncated = { message: "Bank response exceeded the record limit." };
+  if (data === undefined) return null;
+  const serialized = JSON.stringify(data, (key, value) => invalid.test(key) ? undefined : value);
+  return serialized && serialized.length > 24000 ? truncated : serialized ? JSON.parse(serialized) : null;
+}
+
+function isInternalBeneficiary(payload, accountNumber, beneficiaryName) {
+  const normalize = value => String(value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const pending = [payload];
+  for (let visited = 0; pending.length && visited < 10000; visited++) {
+    const row = pending.pop();
+    if (!row || typeof row !== "object") continue;
+    if (!Array.isArray(row)) {
+      const number = row.beneficiaryAccountNumber ?? row.accountNumber ?? row.bankAccountNumber;
+      const name = row.beneficiaryName ?? row.name ?? row.accountName ?? row.displayName ?? row.fullName;
+      const bankName = normalize(row.bankName ?? row.bank?.name);
+      const transferType = row.transferRequestType;
+      const internal = transferType == null ? ["ARUBABANK","ARUBABANKNV"].includes(bankName) : String(transferType) === "1";
+      if (internal && normalize(number) === normalize(accountNumber) && normalize(name) === normalize(beneficiaryName)) return true;
+    }
+    for (const value of Object.values(row)) {
+      if (value && typeof value === "object") pending.push(value);
+    }
+  }
+  return false;
+}
+
+router.post("/bills/transaction", async (req, res) => {
+  const org = req.query.org_uuid;
+  const { billId, source, beneficiaryAccountNumber, amount, description } = req.body ?? {};
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (typeof billId !== "string" || !uuid.test(billId) || typeof source !== "string" || !/^\d{5,32}$/.test(source)
+    || typeof beneficiaryAccountNumber !== "string" || !/^\d{4,32}$/.test(beneficiaryAccountNumber)
+    || typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 || Number(amount.toFixed(2)) !== amount
+    || typeof description !== "string" || !description.trim() || description.length > 100) {
+    return res.status(400).json({ error: "Review the source, beneficiary, full bill balance, and payment description." });
+  }
+  const authorization = req.get("Authorization");
+  const token = authorization?.match(/^Bearer (\S+)$/i)?.[1];
+  if (!token) return res.status(401).json({ error: "Sign in again to use AB Connect." });
+  const userDb = createClient(SUPABASE_URL, process.env.SUPABASE_ANON_KEY || SUPABASE_KEY, {
+    global: { headers: { Authorization: authorization } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  let reserved = false;
+  let bankHttpStatus = null;
+  let bankResponse = null;
+  try {
+    const [session, entitlement, billResult] = await Promise.all([
+      userDb.auth.getUser(token),
+      userDb.rpc("workspace_procurement_enabled"),
+      userDb.from("bills").select("entity_uuid,supplier_uuid,bill_status,currency_code,balance_due")
+        .eq("org_uuid", org).eq("bill_uuid", billId).maybeSingle(),
+    ]);
+    const user = session.data.user;
+    const bill = billResult.data;
+    if (!user || entitlement.data !== true || billResult.error || !bill) {
+      return res.status(403).json({ error: "You do not have access to submit a bank transfer for this bill." });
+    }
+    if (bill.bill_status !== "OPEN" || bill.currency_code !== "AWG" || Number(bill.balance_due) !== amount) {
+      return res.status(409).json({ error: "The bill must be open and its AWG balance must match the reviewed amount." });
+    }
+    const { data: account, error: accountError } = await userDb.from("bank_feed_linked_accounts")
+      .select("ab_login_uuid,portfolio_name,account_uuid").eq("org_uuid", org).eq("currency", "AWG")
+      .eq("bank_account_number", source).maybeSingle();
+    if (accountError || !account) return res.status(409).json({ error: "Choose a linked AWG bank source account." });
+    const [{ data: ledger }, { data: beneficiary }, { data: previous, error: historyError }] = await Promise.all([
+      userDb.from("accounts").select("qbo_account_uuid").eq("org_uuid", org).eq("entity_uuid", bill.entity_uuid)
+        .eq("qbo_account_uuid", account.account_uuid).eq("status", "ACTIVE").eq("pos_concept", "BANK").maybeSingle(),
+      userDb.from("vendor_bank_beneficiaries").select("beneficiary_name").eq("org_uuid", org)
+        .eq("entity_uuid", bill.entity_uuid).eq("vendor_uuid", bill.supplier_uuid).eq("ab_login_uuid", account.ab_login_uuid)
+        .eq("portfolio_name", account.portfolio_name).eq("beneficiary_account_number", beneficiaryAccountNumber).maybeSingle(),
+      userDb.from("bill_bank_transfer_submissions").select("status").eq("org_uuid", org).eq("bill_uuid", billId).maybeSingle(),
+    ]);
+    if (historyError) return res.status(503).json({ error: "The previous bill transfer status could not be checked." });
+    if (previous) return res.status(409).json({ error: "This bill already has a bank submission. Review its saved result before taking further action." });
+    if (!ledger || !beneficiary || source === beneficiaryAccountNumber) {
+      return res.status(409).json({ error: "Choose a bank source for this entity and a linked beneficiary for the vendor." });
+    }
+
+    const { cookie } = await getLoginDetails(org, account.ab_login_uuid, { requireAccount: false });
+    const origin = "https://onlinebank.arubabank.com";
+    const transferJar = new CookieJar();
+    for (const pair of cookie.split(";")) {
+      if (pair.trim()) await transferJar.setCookie(pair.trim() + "; Path=/; Secure", origin, { ignoreError: true });
+    }
+    const bank = wrapper(axios.create({ jar: transferJar, headers: client.defaults.headers, maxRedirects: 0 }));
+    const signal = AbortSignal.timeout(20000);
+    const verification = await getVerificationToken(undefined, signal, bank);
+    const [selection, overview, beneficiaries] = await Promise.all([
+      bank.get(origin + "/api/v2/general/portfolio", { signal }),
+      bank.get(origin + "/api/v2/JSSTBAccounts/getaccountoverview", { signal }),
+      bank.get(origin + "/api/v2/transfers/toaccounts/beneficiaries", { signal, headers: { __requestverificationtoken: verification } }),
+    ]);
+    const active = selection.data?.portfolios?.find(item => item.isSelected === true);
+    const products = overview.data?.portfolios?.[0]?.products || [];
+    if (active?.name !== account.portfolio_name || !products.some(item =>
+      String(item.accountNumber ?? "").replace(/[\s-]/g, "") === source)) {
+      return res.status(409).json({ error: "Switch to the source account’s portfolio in AB Connect and try again." });
+    }
+    if (!isInternalBeneficiary(beneficiaries.data, beneficiaryAccountNumber, beneficiary.beneficiary_name)) {
+      return res.status(409).json({ error: "Aruba Bank did not verify this recipient as an internal beneficiary in the active portfolio." });
+    }
+
+    const { data: claimed, error: claimError } = await supabase.rpc("claim_bill_bank_transfer", {
+      p_bill: billId, p_org: org, p_actor: user.id, p_source: source, p_beneficiary: beneficiaryAccountNumber,
+      p_name: beneficiary.beneficiary_name, p_description: description.trim(), p_amount: amount,
+    });
+    if (claimError) return res.status(503).json({ error: "The bank submission could not be reserved." });
+    if (claimed !== true) return res.status(409).json({ error: "The bill changed, a bank job is active, or a submission already exists. Refresh before proceeding." });
+    reserved = true;
+
+    const response = await bank.post(origin + "/api/v2/transfers/submit", {
+      beneficiaryAccountNumber, beneficiaryName: beneficiary.beneficiary_name,
+      transferRequestType: 1, description: description.trim(), paymentReference: null,
+      amount, currency: "AWG", accountFrom: source, paymentDate: new Date().toISOString(),
+      orderRef: null, editId: null, pageType: "Payments", tZ: 240,
+      isRecurringPayment: false, recurringPaymentPeriod: null, term: "1",
+      recurringTimes: null, endDate: null, saveBeneficiaryAddress: false,
+    }, {
+      signal: AbortSignal.timeout(20000), validateStatus: () => true,
+      headers: { __requestverificationtoken: verification, Referer: origin + "/transfers/internal" },
+    });
+    bankHttpStatus = response.status;
+    bankResponse = responseForBill(response.data);
+    const status = response.status >= 200 && response.status < 300 ? "RESPONSE_RECEIVED" : "OUTCOME_UNKNOWN";
+    const { error } = await supabase.from("bill_bank_transfer_submissions").update({
+      status, bank_http_status: bankHttpStatus, bank_response: bankResponse,
+      finished_at: new Date().toISOString(),
+    }).eq("org_uuid", org).eq("bill_uuid", billId).eq("status", "SENDING");
+    if (error) throw error;
+    return res.status(200).json({ status });
+  } catch (error) {
+    if (reserved) {
+      await supabase.from("bill_bank_transfer_submissions").update({
+        status: "OUTCOME_UNKNOWN", bank_http_status: bankHttpStatus ?? error?.response?.status ?? null,
+        bank_response: bankResponse ?? responseForBill(error?.response?.data), finished_at: new Date().toISOString(),
+      }).eq("org_uuid", org).eq("bill_uuid", billId).eq("status", "SENDING");
+      return res.status(502).json({ error: "The bank outcome could not be confirmed. Check Aruba Bank and the saved bill response before proceeding." });
+    }
+    if (isBankFeedSessionExpired(error)) return res.status(401).json({ error: "Sign in to Aruba Bank again." });
+    return res.status(502).json({ error: "Could not verify the bank transfer details. No request was sent." });
+  }
+});
+
 router.post("/transfer", transferHandler);
 router.post("/transaction", transferHandler);
 
