@@ -1015,7 +1015,7 @@ function maybeDecrypt(value) {
   return decrypt(value);
 }
 
-async function switchBankPortfolio(cookie, portfolioId) {
+async function switchBankPortfolio(cookie, portfolioId, expectedAccountNumber) {
   const bankOrigin = "https://onlinebank.arubabank.com";
   const portfolioUrl = bankOrigin + "/api/v2/general/portfolio";
   const overviewUrl = bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview";
@@ -1033,18 +1033,40 @@ async function switchBankPortfolio(cookie, portfolioId) {
     headers: { __requestverificationtoken: freshToken, Accept: "application/json, text/plain, */*" },
   });
   if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
-  const [overview, selection] = await Promise.all([
-    bank.get(overviewUrl, { signal, headers: { "Cache-Control": "no-cache" } }),
-    bank.get(portfolioUrl, { signal, headers: { "Cache-Control": "no-cache" } }),
-  ]);
-  if (isBankFeedSessionExpired({ response: overview }) || isBankFeedSessionExpired({ response: selection })) {
-    throw new BankFeedSessionExpired();
-  }
-  const active = selection.data?.portfolios?.find(portfolio => portfolio.isSelected === true);
-  const sameIdentity = target && active && active.name === target.name && active.portfolioType === target.portfolioType
-    && portfolios.filter(portfolio => portfolio.name === target.name && portfolio.portfolioType === target.portfolioType).length === 1;
-  const updated = Boolean(active?.id === portfolioId || sameIdentity);
-  return { updated, overview: overview.data, cookie: await jar.getCookieString(overviewUrl) };
+  const confirmationDeadline = Date.now() + (expectedAccountNumber ? 45000 : 0);
+  let confirmedOverview;
+  do {
+    const remainingMs = confirmationDeadline - Date.now();
+    const confirmationSignal = expectedAccountNumber
+      ? AbortSignal.timeout(Math.max(1, Math.min(8000, remainingMs)))
+      : signal;
+    try {
+      const config = { signal: confirmationSignal, headers: { "Cache-Control": "no-cache" } };
+      const selection = await bank.get(portfolioUrl, config);
+      if (isBankFeedSessionExpired({ response: selection })) throw new BankFeedSessionExpired();
+      const active = selection.data?.portfolios?.find(portfolio => portfolio.isSelected === true);
+      const sameIdentity = target && active && active.name === target.name && active.portfolioType === target.portfolioType
+        && portfolios.filter(portfolio => portfolio.name === target.name && portfolio.portfolioType === target.portfolioType).length === 1;
+      if (active?.id === portfolioId || sameIdentity) {
+        const overview = await bank.get(overviewUrl, config);
+        if (isBankFeedSessionExpired({ response: overview })) throw new BankFeedSessionExpired();
+        const products = overview.data?.portfolios?.[0]?.products || [];
+        if (!expectedAccountNumber || products.some(product =>
+          product.accountId && String(product.accountNumber ?? "").replace(/[\s-]/g, "") === expectedAccountNumber)) {
+          confirmedOverview = overview.data;
+          break;
+        }
+      }
+    } catch (error) {
+      const status = error?.response?.status;
+      const retryable = status >= 500 || status === 429 || error?.code === "ERR_CANCELED" || error?.code === "ECONNABORTED";
+      if (!expectedAccountNumber || !retryable || isBankFeedSessionExpired(error)) throw error;
+    }
+    const waitMs = Math.min(2000, confirmationDeadline - Date.now());
+    if (waitMs <= 0) break;
+    await new Promise(resolve => setTimeout(resolve, waitMs));
+  } while (Date.now() < confirmationDeadline);
+  return { updated: Boolean(confirmedOverview), overview: confirmedOverview, cookie: await jar.getCookieString(overviewUrl) };
 }
 
 router.post("/portfolio", async (req, res) => {
@@ -1219,8 +1241,17 @@ cron.schedule("* * * * *", createBankFeedWorker({
         if (matches.length !== 1 || !matches[0].id) {
           throw new FeedError("The mapped Aruba Bank portfolio is unavailable or ambiguous.");
         }
-        const switched = await switchBankPortfolio(cookie, matches[0].id);
-        if (!switched.updated) throw new FeedError("Could not confirm the mapped Aruba Bank portfolio.");
+        let switched;
+        try {
+          switched = await switchBankPortfolio(cookie, matches[0].id, mapping.bank_account_number);
+        } catch (error) {
+          if (isBankFeedSessionExpired(error)) throw error;
+          const status = error?.response?.status;
+          throw new FeedError(Number.isInteger(status)
+            ? "Aruba Bank could not switch portfolios (HTTP " + status + ")."
+            : "Could not switch to the mapped Aruba Bank portfolio.");
+        }
+        if (!switched.updated) throw new FeedError("Aruba Bank did not confirm the selected portfolio and account within 45 seconds.");
         cookie = switched.cookie || cookie;
         product = (switched.overview?.portfolios?.[0]?.products || [])
           .find(item => accountNumber(item) === mapping.bank_account_number);
