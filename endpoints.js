@@ -1212,6 +1212,89 @@ function setarBillPayment(billNumber) {
   };
 }
 
+router.get("/bills/transfer-status", async (req, res) => {
+  res.set("Cache-Control", "private, no-store");
+  const org = req.query.org_uuid;
+  const billId = req.query.bill;
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (typeof org !== "string" || typeof billId !== "string" || !uuid.test(org) || !uuid.test(billId)) {
+    return res.status(400).json({ error: "Select a valid bill." });
+  }
+  const authorization = req.get("Authorization");
+  const token = authorization?.match(/^Bearer (\S+)$/i)?.[1];
+  if (!token) return res.status(401).json({ error: "Sign in again to use AB Connect." });
+  const userDb = createClient(SUPABASE_URL, process.env.SUPABASE_ANON_KEY || SUPABASE_KEY, {
+    global: { headers: { Authorization: authorization } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  try {
+    const { data: { user }, error: authError } = await userDb.auth.getUser(token);
+    if (authError || !user) return res.status(401).json({ error: "Sign in again to use AB Connect." });
+    const { data: attempt, error } = await userDb.from("bill_bank_transfer_submissions")
+      .select("entity_uuid,source_account_number,beneficiary_account_number,amount,currency,description,bank_response")
+      .eq("org_uuid", org).eq("bill_uuid", billId).maybeSingle();
+    if (error || !attempt) return res.status(error ? 503 : 404).json({ error: "Could not load the saved bill transfer." });
+
+    const { data: link, error: linkError } = await userDb.from("bank_feed_linked_accounts")
+      .select("account_uuid,ab_login_uuid,portfolio_name")
+      .eq("org_uuid", org).eq("currency", attempt.currency)
+      .eq("bank_account_number", attempt.source_account_number).maybeSingle();
+    if (linkError || !link) return res.status(linkError ? 503 : 409).json({ error: "Could not verify the linked source account." });
+    const { data: ledger, error: ledgerError } = await userDb.from("accounts").select("qbo_account_uuid")
+      .eq("org_uuid", org).eq("entity_uuid", attempt.entity_uuid).eq("qbo_account_uuid", link.account_uuid)
+      .eq("status", "ACTIVE").eq("pos_concept", "BANK").maybeSingle();
+    if (ledgerError || !ledger) return res.status(ledgerError ? 503 : 409).json({ error: "Could not verify this bill’s bank account." });
+
+    const { cookie } = await getLoginDetails(org, link.ab_login_uuid, { requireAccount: false });
+    const origin = "https://onlinebank.arubabank.com";
+    const jar = new CookieJar();
+    for (const pair of cookie.split(";")) {
+      if (pair.trim()) await jar.setCookie(pair.trim() + "; Path=/; Secure", origin, { ignoreError: true });
+    }
+    const bank = wrapper(axios.create({ jar, headers: client.defaults.headers, maxRedirects: 0 }));
+    const signal = AbortSignal.timeout(20000);
+    const { data: selection } = await bank.get(origin + "/api/v2/general/portfolio", { signal });
+    const portfolios = Array.isArray(selection?.portfolios) ? selection.portfolios : [];
+    const matches = portfolios.filter(item => item.name === link.portfolio_name);
+    const portfolio = matches.length === 1 ? matches[0] : null;
+    if (!portfolio?.id) {
+      return res.status(409).json({ error: "Could not uniquely identify the portfolio for this transfer." });
+    }
+    const verification = await getVerificationToken(undefined, signal, bank);
+    const response = await bank.get(origin + "/api/v2/basket/payments", {
+      params: { portfolioId: portfolio.id }, signal,
+      headers: { __requestverificationtoken: verification, Referer: origin + "/transfers/basket" },
+    });
+    if (isBankFeedSessionExpired({ response }) || response.data?.loginErrorMessage) throw new BankFeedSessionExpired();
+    const { initiatedPayments, errorCode, errorDescription, errorMessageGlobalCheck } = response.data ?? {};
+    if (!Array.isArray(initiatedPayments) || errorCode || errorDescription || errorMessageGlobalCheck) {
+      return res.status(502).json({ error: "Aruba Bank could not confirm the pending transfers." });
+    }
+
+    const normalize = value => String(value ?? "").trim().toUpperCase();
+    const savedId = attempt.bank_response?.paymentId;
+    const reference = normalize(attempt.description);
+    const payments = initiatedPayments.filter(payment =>
+      normalize(payment?.accountFrom) === attempt.source_account_number
+      && normalize(payment.beneficiaryAccountNumber) === attempt.beneficiary_account_number
+      && payment.amount?.currencyCode === attempt.currency
+      && Number(payment.amount.amount) === Number(attempt.amount)
+      && (savedId ? payment.id === savedId
+        : reference && [reference, "6-" + reference].includes(normalize(payment.description))));
+    if (payments.length !== 1) {
+      return res.json({ status: payments.length ? "MULTIPLE_MATCHES" : "NOT_FOUND" });
+    }
+    const payment = payments[0];
+    return res.json({
+      status: payment.canBeApproved === true || Number(payment.numberOfApprovalsRemaining) > 0 ? "AWAITING_APPROVAL" : "IN_BASKET",
+      reference: payment.bankMateReferenceNumber || payment.description || null,
+    });
+  } catch (error) {
+    if (isBankFeedSessionExpired(error)) return res.status(401).json({ error: "Sign in to Aruba Bank again." });
+    return res.status(502).json({ error: "Could not check the Aruba Bank basket." });
+  }
+});
+
 router.post("/bills/transaction", async (req, res) => {
   const org = req.query.org_uuid;
   const { billId, source, beneficiaryAccountNumber, amount, description } = req.body ?? {};
