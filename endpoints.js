@@ -6,7 +6,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CookieJar } from "tough-cookie";
 import { wrapper } from "axios-cookiejar-support";
 import dotenv from "dotenv";
-import { decrypt } from "./cryptoHelpers.js";
+import { decrypt, encrypt } from "./cryptoHelpers.js";
 import multer from "multer";
 import pdfParse from "pdf-parse/lib/pdf-parse.js"; // ✅ Direct import to avoid test PDF issue
 import { chromium } from "playwright";
@@ -139,6 +139,31 @@ function extractPrimaryAccountId(overview) {
   return products[0]?.accountId || null;
 }
 
+async function refreshBankSession(cookie) {
+  const bankOrigin = "https://onlinebank.arubabank.com";
+  const overviewUrl = bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview";
+  const sessionJar = new CookieJar();
+  for (const cookiePair of cookie.split(";")) {
+    if (cookiePair.trim()) {
+      await sessionJar.setCookie(cookiePair.trim() + "; Path=/; Secure", bankOrigin, { ignoreError: true });
+    }
+  }
+
+  // Keep Aruba Bank's replacement cookies isolated to this connection.
+  const sessionClient = wrapper(axios.create({ jar: sessionJar, headers: client.defaults.headers, timeout: 10000 }));
+  const refreshed = await sessionClient.get(bankOrigin + "/api/v2/general/refreshsession");
+  if (isBankFeedSessionExpired({ response: refreshed })) throw new BankFeedSessionExpired();
+
+  const overview = await sessionClient.get(overviewUrl, { headers: { "Cache-Control": "no-cache" } });
+  if (isBankFeedSessionExpired({ response: overview })) throw new BankFeedSessionExpired();
+  const refreshedCookie = await sessionJar.getCookieString(overviewUrl);
+  if (!refreshedCookie || !Array.isArray(overview.data?.portfolios)) {
+    throw new Error("Bank returned an invalid account overview after refresh.");
+  }
+
+  return { overview: overview.data, cookie: refreshedCookie };
+}
+
 // Cron: refresh session every 4 minutes for all active sessions
 cron.schedule("*/4 * * * *", async () => {
   try {
@@ -152,16 +177,11 @@ cron.schedule("*/4 * * * *", async () => {
     for (const { org_uuid, ab_login_uuid, cookie, accountId } of activeSessions) {
       try {
         const decryptedCookie = decrypt(cookie);
-        await client.get("https://onlinebank.arubabank.com/api/v2/general/refreshsession", {
-          headers: { Cookie: decryptedCookie },
-        });
-
-        const overview = await getAccountOverview(decryptedCookie);
-        const refreshedAccountId = extractPrimaryAccountId(overview);
-
-        if (!Array.isArray(overview?.portfolios)) throw new Error("Bank returned an invalid account overview.");
+        const refreshed = await refreshBankSession(decryptedCookie);
+        const refreshedAccountId = extractPrimaryAccountId(refreshed.overview);
 
         const update = { last_connection_synced_at: new Date().toISOString() };
+        if (refreshed.cookie !== decryptedCookie) update.cookie = encrypt(refreshed.cookie);
         if (refreshedAccountId && refreshedAccountId !== accountId) update.accountId = refreshedAccountId;
         const { error: updateErr } = await supabase.from("ab_login_details")
           .update(update)
