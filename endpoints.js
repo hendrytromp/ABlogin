@@ -1156,7 +1156,7 @@ const transferHandler = async (req, res) => {
 router.post("/transfer", transferHandler);
 router.post("/transaction", transferHandler);
 
-async function searchBankTransactions({ cookie, accountId, bankAccountNumber, startDate, endDate, transactionType, cursor }) {
+async function searchBankTransactions({ cookie, accountId, bankAccountNumber, startDate, endDate, transactionType, cursor, scheduled = false }) {
   const signal = AbortSignal.timeout(25000);
   const bankOrigin = "https://onlinebank.arubabank.com";
   const searchJar = new CookieJar();
@@ -1175,9 +1175,18 @@ async function searchBankTransactions({ cookie, accountId, bankAccountNumber, st
       : "Could not load the Aruba Bank transaction verification page.");
   }
   if (bankAccountNumber) {
-    const overview = await bank.get(bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview", {
-      signal, headers: { "Cache-Control": "no-cache" },
-    });
+    let overview;
+    try {
+      overview = await bank.get(bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview", {
+        signal, headers: { "Cache-Control": "no-cache" },
+      });
+    } catch (error) {
+      if (!scheduled || isBankFeedSessionExpired(error)) throw error;
+      const status = error?.response?.status;
+      throw new FeedError(Number.isInteger(status)
+        ? "Could not verify the active Aruba Bank account (HTTP " + status + ")."
+        : "Could not verify the active Aruba Bank account.");
+    }
     if (isBankFeedSessionExpired({ response: overview })) throw new BankFeedSessionExpired();
     const account = (overview.data?.portfolios?.[0]?.products || []).find(item =>
       String(item.accountNumber ?? "").replace(/[\s-]/g, "") === bankAccountNumber);
@@ -1198,7 +1207,14 @@ async function searchBankTransactions({ cookie, accountId, bankAccountNumber, st
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
       },
     },
-  );
+  ).catch(error => {
+    if (!scheduled || isBankFeedSessionExpired(error)) throw error;
+    const status = error?.response?.status;
+    const context = " for " + startDate.slice(0, 10) + " to " + endDate.slice(0, 10) + " at cursor " + cursor;
+    throw new FeedError(Number.isInteger(status)
+      ? "Aruba Bank transaction search returned HTTP " + status + context + "."
+      : "Aruba Bank transaction search failed" + context + ".");
+  });
   if (isBankFeedSessionExpired({ response })) throw new BankFeedSessionExpired();
   return response.data;
 }
@@ -1293,7 +1309,7 @@ cron.schedule("* * * * *", createBankFeedWorker({
       };
     }
   },
-  search: searchBankTransactions,
+  search: request => searchBankTransactions({ ...request, scheduled: true }),
 }));
 
 router.post("/searchtransactions", async (req, res) => {
