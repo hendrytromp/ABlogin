@@ -1211,20 +1211,19 @@ cron.schedule("* * * * *", createBankFeedWorker({
       }
       let { cookie } = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
       const overview = await getAccountOverview(cookie, AbortSignal.timeout(25000));
-      const portfolios = overview?.portfolios || [];
-      const portfolio = portfolios.find(entry => (entry.products || [])
-        .some(product => accountNumber(product) === mapping.bank_account_number))
-        || portfolios.find(entry => entry.name === mapping.portfolio_name);
-      if (!portfolio?.id) throw new FeedError("The mapped Aruba Bank portfolio is unavailable.");
-      let product = (portfolio.products || []).find(item => accountNumber(item) === mapping.bank_account_number);
-      if (!product?.accountId || portfolio.id !== portfolios[0]?.id) {
-        const switched = await switchBankPortfolio(cookie, portfolio.id);
-        const selectedPortfolio = switched.overview?.portfolios?.[0];
-        if (!switched.updated && selectedPortfolio?.name !== mapping.portfolio_name) {
-          throw new FeedError("Could not select the mapped Aruba Bank portfolio.");
+      let product = (overview?.portfolios?.[0]?.products || [])
+        .find(item => accountNumber(item) === mapping.bank_account_number);
+      if (!product?.accountId) {
+        const { portfolios = [] } = await getPortfolios(cookie, AbortSignal.timeout(25000));
+        const matches = portfolios.filter(portfolio => portfolio.name === mapping.portfolio_name);
+        if (matches.length !== 1 || !matches[0].id) {
+          throw new FeedError("The mapped Aruba Bank portfolio is unavailable or ambiguous.");
         }
+        const switched = await switchBankPortfolio(cookie, matches[0].id);
+        if (!switched.updated) throw new FeedError("Could not confirm the mapped Aruba Bank portfolio.");
         cookie = switched.cookie || cookie;
-        product = (selectedPortfolio?.products || []).find(item => accountNumber(item) === mapping.bank_account_number);
+        product = (switched.overview?.portfolios?.[0]?.products || [])
+          .find(item => accountNumber(item) === mapping.bank_account_number);
       }
       if (!product?.accountId) throw new FeedError("The mapped Aruba Bank account is unavailable in its portfolio.");
       yield {
