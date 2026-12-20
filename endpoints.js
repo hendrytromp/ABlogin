@@ -1156,7 +1156,7 @@ const transferHandler = async (req, res) => {
 router.post("/transfer", transferHandler);
 router.post("/transaction", transferHandler);
 
-async function searchBankTransactions({ cookie, accountId, startDate, endDate, transactionType, cursor }) {
+async function searchBankTransactions({ cookie, accountId, bankAccountNumber, startDate, endDate, transactionType, cursor }) {
   const signal = AbortSignal.timeout(25000);
   const bankOrigin = "https://onlinebank.arubabank.com";
   const searchJar = new CookieJar();
@@ -1173,6 +1173,16 @@ async function searchBankTransactions({ cookie, accountId, startDate, endDate, t
     throw new FeedError(Number.isInteger(status)
       ? "Could not load the Aruba Bank transaction verification page (HTTP " + status + ")."
       : "Could not load the Aruba Bank transaction verification page.");
+  }
+  if (bankAccountNumber) {
+    const overview = await bank.get(bankOrigin + "/api/v2/JSSTBAccounts/getaccountoverview", {
+      signal, headers: { "Cache-Control": "no-cache" },
+    });
+    if (isBankFeedSessionExpired({ response: overview })) throw new BankFeedSessionExpired();
+    const account = (overview.data?.portfolios?.[0]?.products || []).find(item =>
+      String(item.accountNumber ?? "").replace(/[\s-]/g, "") === bankAccountNumber);
+    if (!account?.accountId) throw new FeedError("The linked bank account is no longer available in the active portfolio.");
+    accountId = account.accountId;
   }
   const response = await bank.post(
     "https://onlinebank.arubabank.com/api/v2/transactionsearch/transactions",
@@ -1274,7 +1284,7 @@ cron.schedule("* * * * *", createBankFeedWorker({
       }
       if (!product?.accountId) throw new FeedError("The mapped Aruba Bank account is unavailable in its portfolio.");
       yield {
-        connection: { cookie, accountId: product.accountId },
+        connection: { cookie, accountId: product.accountId, bankAccountNumber: mapping.bank_account_number },
         account: {
           id: mapping.bank_account_number, number: mapping.bank_account_number,
           name: product.accountName || product.displayName || "Bank account",
@@ -1324,7 +1334,7 @@ router.post("/searchtransactions", async (req, res) => {
       feedAccount = await loadBankFeedAccount({ cookie, accountId });
     }
     const result = await searchBankTransactions({
-      cookie, accountId, startDate, endDate, transactionType, cursor,
+      cookie, accountId, bankAccountNumber, startDate, endDate, transactionType, cursor,
     });
     res.json(feedAccount ? { ...result, feedAccount } : result);
   } catch (err) {
