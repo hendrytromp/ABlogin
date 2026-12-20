@@ -33,6 +33,7 @@ function bankRows(items, accountKey, start, end) {
     const source = providerId || JSON.stringify([reference, date, direction, amount, currency]);
     return [{ source_key: hash([accountKey, source]), direction, transaction_date: date,
       reference_number: reference || null, description: text(item.description, 2000), amount, currency,
+      transaction_code: typeof item.transactionCode === "string" && /^[A-Za-z0-9_-]{1,32}$/.test(item.transactionCode) ? item.transactionCode : null,
       balance_amount: validBalance ? balance : null, balance_currency: validBalance ? balanceCurrency : null }];
   });
 }
