@@ -42,7 +42,7 @@ const client = wrapper(
 );
 
 router.post("/logout", async (req, res) => {
-  const { org_uuid, ab_login_uuid: requestedUuid, purpose } = req.query;
+  const { org_uuid, ab_login_uuid: requestedUuid, purpose, entity_uuid } = req.query;
   const table = bankSessionTable(purpose);
   if (!table) return res.status(400).json({ error: "Invalid bank login purpose." });
   const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -52,7 +52,7 @@ router.post("/logout", async (req, res) => {
   }
 
   try {
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, purpose);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, purpose, entity_uuid);
     if (!ab_login_uuid) return res.sendStatus(204);
     const connection = { org_uuid, ab_login_uuid };
     const { data: session, error: lookupError } = await supabase
@@ -103,10 +103,11 @@ router.post("/logout", async (req, res) => {
   }
 });
 
-async function resolveBankConnection(orgUuid, connectionUuid, purpose) {
-  if (connectionUuid) return connectionUuid;
-  const { data, error } = await supabase.from(bankSessionTable(purpose))
-    .select("ab_login_uuid").eq("org_uuid", orgUuid).maybeSingle();
+async function resolveBankConnection(orgUuid, connectionUuid, purpose, entityUuid) {
+  let query = supabase.from(bankSessionTable(purpose)).select("ab_login_uuid").eq("org_uuid", orgUuid);
+  if (entityUuid) query = query.eq("entity_uuid", entityUuid);
+  if (connectionUuid) query = query.eq("ab_login_uuid", connectionUuid);
+  const { data, error } = await query.maybeSingle();
   if (error) throw error;
   return data?.ab_login_uuid ?? null;
 }
@@ -316,15 +317,16 @@ function maskBankUsername(encrypted) {
 }
 
 router.get("/connection", async (req, res) => {
-  const { org_uuid, purpose } = req.query;
+  const { org_uuid, purpose, entity_uuid } = req.query;
   const table = bankSessionTable(purpose);
   if (!table) return res.status(400).json({ error: "Invalid bank login purpose." });
   try {
-    const { data, error } = await supabase.from(table)
-      .select("ab_login_uuid, username_encrypted, last_connection_synced_at, has_saved_session:cookie")
-      .eq("org_uuid", org_uuid).maybeSingle();
+    let query = supabase.from(table).select("ab_login_uuid, username_encrypted, last_connection_synced_at, has_saved_session:cookie")
+      .eq("org_uuid", org_uuid);
+    if (entity_uuid) query = query.eq("entity_uuid", entity_uuid);
+    const { data, error } = await query.maybeSingle();
     if (error) throw error;
-    return res.json({ purpose: purpose ?? "manual", connection: data?.username_encrypted ? {
+    return res.json({ purpose: purpose ?? "manual", entityUuid: entity_uuid ?? null, connection: data?.username_encrypted ? {
       id: data.ab_login_uuid,
       maskedUsername: maskBankUsername(data.username_encrypted),
       hasSession: Boolean(data.has_saved_session),
@@ -338,7 +340,7 @@ router.get("/connection", async (req, res) => {
 router.get("/accountoverview", async (req, res) => {
   try {
     const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, undefined, req.query.entity_uuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie, usernameEncrypted } = await getLoginDetails(org_uuid, ab_login_uuid, { includeUsername: true, requireAccount: false });
     const overview = await getAccountOverview(cookie);
@@ -1010,7 +1012,7 @@ router.get("/verificationtoken", async (_, res) => {
 router.get("/portfolio", async (req, res) => {
   try {
     const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, undefined, req.query.entity_uuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: false });
     const data = await getPortfolios(cookie);
@@ -1086,7 +1088,7 @@ async function switchBankPortfolio(cookie, portfolioId, expectedAccountNumber) {
 router.post("/portfolio", async (req, res) => {
   try {
     const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, undefined, req.query.entity_uuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { portfolioId } = req.body;
 
@@ -1534,8 +1536,14 @@ async function loadBankFeedAccount({ cookie, accountId }) {
 
 cron.schedule("* * * * *", createBankFeedWorker({
   supabase,
-  loadTargets: async function* (orgUuid, sourceAccountNumber) {
-    const connectionUuid = await resolveBankConnection(orgUuid, undefined, "automatic");
+  async resolveConnection(orgUuid, sourceAccountNumber) {
+    if (!sourceAccountNumber) return resolveBankConnection(orgUuid, undefined, "automatic");
+    const { data: mapping, error } = await supabase.from("bank_feed_linked_accounts")
+      .select("entity_uuid").eq("org_uuid", orgUuid).eq("bank_account_number", sourceAccountNumber).maybeSingle();
+    if (error || !mapping?.entity_uuid) throw new FeedError("The scheduled bank account needs a unique entity mapping.");
+    return resolveBankConnection(orgUuid, undefined, "automatic", mapping.entity_uuid);
+  },
+  loadTargets: async function* (orgUuid, sourceAccountNumber, connectionUuid) {
     if (!connectionUuid) throw new BankFeedSessionExpired();
     const connection = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false, purpose: "automatic" });
     const { data: mappings, error } = await supabase.from("bank_feed_account_mappings")
@@ -1550,6 +1558,20 @@ cron.schedule("* * * * *", createBankFeedWorker({
       const { data: schedule, error: scheduleError } = await query.maybeSingle();
       if (scheduleError) throw new FeedError("Could not load the automatic import accounts.");
       selectedNumbers = schedule?.source_account_numbers;
+    }
+    if (!sourceAccountNumber) {
+      const { data: automatic, error: automaticError } = await supabase.from(bankSessionTable("automatic"))
+        .select("entity_uuid").eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid).single();
+      const { count, error: countError } = await supabase.from("ab_login_details")
+        .select("ab_login_uuid", { count: "exact", head: true }).eq("org_uuid", orgUuid);
+      if (automaticError || countError || count > 1) throw new FeedError("Choose a bank account for this legacy schedule before running it.");
+      if (mappings.length) {
+        const { data: linked, error: linkedError } = await supabase.from("bank_feed_linked_accounts")
+          .select("bank_account_number").eq("org_uuid", orgUuid).eq("entity_uuid", automatic.entity_uuid);
+        if (linkedError || (linked ?? []).length !== mappings.length) {
+          throw new FeedError("Choose a bank account in the automatic login’s entity before running this legacy schedule.");
+        }
+      }
     }
     const sources = Array.isArray(selectedNumbers)
       ? mappings.filter(mapping => selectedNumbers.includes(mapping.bank_account_number))
@@ -1630,7 +1652,7 @@ router.post("/searchtransactions", async (req, res) => {
       return res.status(400).json({ error: "transactionType must be 0 (all), 1 (debit), or 2 (credit)." });
     }
 
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, undefined, req.query.entity_uuid);
     connectionId = ab_login_uuid;
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie, accountId: savedAccountId } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: !bankAccountNumber });
@@ -1776,7 +1798,7 @@ router.get("/beneficiaries", async (req, res) => {
       || (entity_uuid !== undefined && (typeof entity_uuid !== "string" || !uuid.test(entity_uuid)))) {
       return res.status(400).json({ error: "Invalid bank connection or entity." });
     }
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, undefined, req.query.entity_uuid);
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect Aruba Bank first." });
     let portfolioName;
     if (entity_uuid) {

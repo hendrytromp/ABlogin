@@ -75,7 +75,7 @@ class ArubaBankAPI {
   }
 
 
-  async login(username, password, org_uuid, ab_login_uuid, purpose) {
+  async login(username, password, org_uuid, ab_login_uuid, purpose, entity_uuid, existingConnection) {
     try {
       // STEP 1: Get the page and token
       const response = await this.client.get(this.getUrl());
@@ -128,7 +128,7 @@ class ArubaBankAPI {
       if (!accountId) throw new Error("No account was available after bank login.");
 
       const sessionCookies = await this.cookieJarToString();
-      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId, username, purpose);
+      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId, username, purpose, entity_uuid, existingConnection);
       return true;
     } catch (error) {
       throw error;
@@ -138,12 +138,12 @@ class ArubaBankAPI {
 /**
  * Inserts or updates the login details for a specific organization.
  * Encrypts the username, session token, and cookie before saving.
- * Uses upsert so that if a record exists with the same org_uuid and ab_login_uuid, it is updated.
+ * Updates the saved connection only if its credentials have not changed during sign-in.
  */
-async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId, username, purpose) {
+async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId, username, purpose, entity_uuid, existingConnection) {
     if (!cookies || !token) throw new Error("Bank session credentials are missing.");
 
-    const { error } = await this.supabase.from(bankSessionTable(purpose)).upsert({
+    const details = {
       cookie: encrypt(cookies),
       token: encrypt(token),
       username_encrypted: encrypt(username),
@@ -151,8 +151,28 @@ async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accoun
       last_connection_synced_at: new Date().toISOString(),
       org_uuid,
       ab_login_uuid,
+      entity_uuid,
       accountId,
-    }, { onConflict: "org_uuid,ab_login_uuid" });
+    };
+    const table = this.supabase.from(bankSessionTable(purpose));
+    if (!existingConnection) {
+      const { error } = await table.insert(details);
+      if (error?.code === "23505") {
+        throw Object.assign(new Error("Bank login already exists."), { code: "BANK_LOGIN_CHANGED" });
+      }
+      if (error) throw new Error("Could not save the bank session.");
+      return;
+    }
+
+    let update = table.update(details).match({ org_uuid, entity_uuid, ab_login_uuid });
+    for (const field of ["username_encrypted", "cookie"]) {
+      const previous = existingConnection[field];
+      update = previous == null ? update.is(field, null) : update.eq(field, previous);
+    }
+    const { data, error } = await update.select("ab_login_uuid").maybeSingle();
+    if (!error && !data) {
+      throw Object.assign(new Error("Bank login changed."), { code: "BANK_LOGIN_CHANGED" });
+    }
 
     if (error) throw new Error("Could not save the bank session.");
   }

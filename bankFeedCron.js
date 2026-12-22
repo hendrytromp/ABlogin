@@ -1,5 +1,4 @@
 import { clearBankSessionAlert, sendBankSyncAlert } from "./bankSyncAlerts.js";
-import { bankSessionTable } from "./bankSessionTable.js";
 import { createHash } from "node:crypto";
 
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -68,19 +67,16 @@ function moveDate(value, days) {
   return date.toISOString().slice(0, 10);
 }
 
-export function createBankFeedWorker({ supabase, loadTargets, search }) {
+export function createBankFeedWorker({ supabase, resolveConnection, loadTargets, search }) {
   let running = false;
 
   async function run(job) {
     let errorMessage = null;
     let connectionId = null;
     try {
-      const { data, error } = await supabase.from(bankSessionTable("automatic"))
-        .select("ab_login_uuid").eq("org_uuid", job.org_uuid).maybeSingle();
-      if (error) throw error;
-      connectionId = data?.ab_login_uuid ?? null;
+      connectionId = await resolveConnection(job.org_uuid, job.source_account_number);
 
-      for await (const { connection, account } of loadTargets(job.org_uuid, job.source_account_number)) {
+      for await (const { connection, account } of loadTargets(job.org_uuid, job.source_account_number, connectionId)) {
         const accountKey = hash([job.org_uuid, "ARUBA_BANK", account.id]);
         let start = job.start_date;
         while (start <= job.end_date) {
