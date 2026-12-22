@@ -1,3 +1,4 @@
+import { bankSessionTable } from "./bankSessionTable.js";
 import express from "express";
 import axios from "axios";
 import cron from "node-cron";
@@ -40,7 +41,9 @@ const client = wrapper(
 );
 
 router.post("/logout", async (req, res) => {
-  const { org_uuid, ab_login_uuid: requestedUuid } = req.query;
+  const { org_uuid, ab_login_uuid: requestedUuid, purpose } = req.query;
+  const table = bankSessionTable(purpose);
+  if (!table) return res.status(400).json({ error: "Invalid bank login purpose." });
   const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (typeof org_uuid !== "string" || !uuidPattern.test(org_uuid)
     || (requestedUuid !== undefined && (typeof requestedUuid !== "string" || !uuidPattern.test(requestedUuid)))) {
@@ -48,11 +51,11 @@ router.post("/logout", async (req, res) => {
   }
 
   try {
-    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid, purpose);
     if (!ab_login_uuid) return res.sendStatus(204);
     const connection = { org_uuid, ab_login_uuid };
     const { data: session, error: lookupError } = await supabase
-      .from("ab_login_details")
+      .from(table)
       .select("cookie, token")
       .match(connection)
       .maybeSingle();
@@ -79,7 +82,7 @@ router.post("/logout", async (req, res) => {
     }
 
     const update = supabase
-      .from("ab_login_details")
+      .from(table)
       .update({ cookie: null, token: null, cron_active: false })
       .match(connection);
     const { data: cleared, error } = await (session.cookie === null
@@ -99,17 +102,17 @@ router.post("/logout", async (req, res) => {
   }
 });
 
-async function resolveBankConnection(orgUuid, connectionUuid) {
+async function resolveBankConnection(orgUuid, connectionUuid, purpose) {
   if (connectionUuid) return connectionUuid;
-  const { data, error } = await supabase.from("ab_login_details")
+  const { data, error } = await supabase.from(bankSessionTable(purpose))
     .select("ab_login_uuid").eq("org_uuid", orgUuid).maybeSingle();
   if (error) throw error;
   return data?.ab_login_uuid ?? null;
 }
 
-async function getLoginDetails(org_uuid, ab_login_uuid, { includeUsername = false, requireAccount = true } = {}) {
+async function getLoginDetails(org_uuid, ab_login_uuid, { includeUsername = false, requireAccount = true, purpose } = {}) {
   const { data, error } = await supabase
-    .from("ab_login_details")
+    .from(bankSessionTable(purpose))
     .select(includeUsername ? "cookie, accountId, token, username_encrypted" : "cookie, accountId, token")
     .eq("org_uuid", org_uuid)
     .eq("ab_login_uuid", ab_login_uuid)
@@ -166,10 +169,10 @@ async function refreshBankSession(cookie) {
 }
 
 // Cron: refresh session every 4 minutes for all active sessions
-cron.schedule("*/4 * * * *", async () => {
+async function refreshSavedSessions(table) {
   try {
     const { data: activeSessions, error } = await supabase
-      .from("ab_login_details")
+      .from(table)
       .select("org_uuid, ab_login_uuid, cookie, accountId")
       .eq("cron_active", true);
 
@@ -184,7 +187,7 @@ cron.schedule("*/4 * * * *", async () => {
         const update = { last_connection_synced_at: new Date().toISOString() };
         if (refreshed.cookie !== decryptedCookie) update.cookie = encrypt(refreshed.cookie);
         if (refreshedAccountId && refreshedAccountId !== accountId) update.accountId = refreshedAccountId;
-        const { error: updateErr } = await supabase.from("ab_login_details")
+        const { error: updateErr } = await supabase.from(table)
           .update(update)
           .match({ org_uuid, ab_login_uuid, cookie, cron_active: true });
         if (updateErr) throw updateErr;
@@ -195,8 +198,11 @@ cron.schedule("*/4 * * * *", async () => {
   } catch (err) {
     console.error("❌ Global refresh job failed:", err.message);
   }
-});
+}
 
+cron.schedule("*/4 * * * *", async () => {
+  await Promise.all([refreshSavedSessions(bankSessionTable()), refreshSavedSessions(bankSessionTable("automatic"))]);
+});
 
 export async function switchPortfolioRaw(portfolioId, encryptedCookie) {
   try {
@@ -305,9 +311,11 @@ function maskBankUsername(encrypted) {
 }
 
 router.get("/connection", async (req, res) => {
-  const { org_uuid } = req.query;
+  const { org_uuid, purpose } = req.query;
+  const table = bankSessionTable(purpose);
+  if (!table) return res.status(400).json({ error: "Invalid bank login purpose." });
   try {
-    const { data, error } = await supabase.from("ab_login_details")
+    const { data, error } = await supabase.from(table)
       .select("ab_login_uuid, username_encrypted, last_connection_synced_at, has_saved_session:cookie")
       .eq("org_uuid", org_uuid).maybeSingle();
     if (error) throw error;
@@ -1521,12 +1529,12 @@ async function loadBankFeedAccount({ cookie, accountId }) {
 cron.schedule("* * * * *", createBankFeedWorker({
   supabase,
   loadTargets: async function* (orgUuid, sourceAccountNumber) {
-    const connectionUuid = await resolveBankConnection(orgUuid);
+    const connectionUuid = await resolveBankConnection(orgUuid, undefined, "automatic");
     if (!connectionUuid) throw new BankFeedSessionExpired();
-    const connection = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
+    const connection = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false, purpose: "automatic" });
     const { data: mappings, error } = await supabase.from("bank_feed_account_mappings")
-      .select("bank_account_number,portfolio_name,currency,account_uuid")
-      .eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid).order("bank_account_number");
+      .select("ab_login_uuid,bank_account_number,portfolio_name,currency,account_uuid")
+      .eq("org_uuid", orgUuid).order("bank_account_number");
     if (error) throw new FeedError("Could not load mapped Bank Feed accounts.");
     let selectedNumbers = sourceAccountNumber ? [sourceAccountNumber] : null;
     if (!sourceAccountNumber) {
@@ -1553,12 +1561,12 @@ cron.schedule("* * * * *", createBankFeedWorker({
     const accountNumber = product => String(product.accountNumber || "").replace(/[\s-]/g, "");
     for (const mapping of sources) {
       const { data: ledgerAccount, error: ledgerError } = await supabase.from("bank_feed_linked_accounts")
-        .select("account_uuid").eq("org_uuid", orgUuid).eq("ab_login_uuid", connectionUuid)
+        .select("account_uuid").eq("org_uuid", orgUuid).eq("ab_login_uuid", mapping.ab_login_uuid)
         .eq("bank_account_number", mapping.bank_account_number).maybeSingle();
       if (ledgerError || ledgerAccount?.account_uuid !== mapping.account_uuid) {
         throw new FeedError("The mapped ledger account must be an active Bank account.");
       }
-      let { cookie } = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false });
+      let { cookie } = await getLoginDetails(orgUuid, connectionUuid, { requireAccount: false, purpose: "automatic" });
       const overview = await getAccountOverview(cookie, AbortSignal.timeout(25000));
       let product = (overview?.portfolios?.[0]?.products || [])
         .find(item => accountNumber(item) === mapping.bank_account_number);

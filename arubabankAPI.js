@@ -1,3 +1,4 @@
+import { bankSessionTable } from "./bankSessionTable.js";
 // arubabankAPI.js
 import axios from "axios";
 import { wrapper } from "axios-cookiejar-support";
@@ -74,7 +75,7 @@ class ArubaBankAPI {
   }
 
 
-  async login(username, password, org_uuid, ab_login_uuid) {
+  async login(username, password, org_uuid, ab_login_uuid, purpose) {
     try {
       // STEP 1: Get the page and token
       const response = await this.client.get(this.getUrl());
@@ -127,7 +128,7 @@ class ArubaBankAPI {
       if (!accountId) throw new Error("No account was available after bank login.");
 
       const sessionCookies = await this.cookieJarToString();
-      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId, username);
+      await this.saveLoginDetailsToSupabase(sessionCookies, hiddenToken, org_uuid, ab_login_uuid, accountId, username, purpose);
       return true;
     } catch (error) {
       throw error;
@@ -139,10 +140,10 @@ class ArubaBankAPI {
  * Encrypts the username, session token, and cookie before saving.
  * Uses upsert so that if a record exists with the same org_uuid and ab_login_uuid, it is updated.
  */
-async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId, username) {
+async saveLoginDetailsToSupabase(cookies, token, org_uuid, ab_login_uuid, accountId, username, purpose) {
     if (!cookies || !token) throw new Error("Bank session credentials are missing.");
 
-    const { error } = await this.supabase.from("ab_login_details").upsert({
+    const { error } = await this.supabase.from(bankSessionTable(purpose)).upsert({
       cookie: encrypt(cookies),
       token: encrypt(token),
       username_encrypted: encrypt(username),

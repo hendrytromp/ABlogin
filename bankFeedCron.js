@@ -42,7 +42,7 @@ export class FeedError extends Error {}
 
 export class BankFeedSessionExpired extends Error {
   constructor() {
-    super("Sign in to Aruba Bank to resume scheduled imports.");
+    super("Sign in with the automatic Aruba Bank login to resume scheduled imports.");
   }
 }
 
@@ -78,7 +78,7 @@ async function sendImportAlert(supabase, job, sessionExpired, bankStatus) {
         : "Scheduled Aruba Bank Feed import failed",
       html: sessionExpired
         ? '<p>The scheduled Bank Feed import paused because the Aruba Bank session ended.</p>'
-          + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> and sign in again. '
+          + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> and sign in again under Automatic bank feed import. '
           + 'Imports will resume on the next scheduled run.</p>'
         : '<p>The scheduled Bank Feed import failed'
           + (Number.isInteger(bankStatus) ? ' (HTTP ' + bankStatus + ')' : '') + '.</p>'
