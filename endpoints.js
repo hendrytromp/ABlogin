@@ -1,3 +1,4 @@
+import { clearBankSessionAlert, sendBankSyncAlert } from "./bankSyncAlerts.js";
 import { bankSessionTable } from "./bankSessionTable.js";
 import express from "express";
 import axios from "axios";
@@ -169,7 +170,8 @@ async function refreshBankSession(cookie) {
 }
 
 // Cron: refresh session every 4 minutes for all active sessions
-async function refreshSavedSessions(table) {
+async function refreshSavedSessions(purpose) {
+  const table = bankSessionTable(purpose);
   try {
     const { data: activeSessions, error } = await supabase
       .from(table)
@@ -184,7 +186,7 @@ async function refreshSavedSessions(table) {
         const refreshed = await refreshBankSession(decryptedCookie);
         const refreshedAccountId = extractPrimaryAccountId(refreshed.overview);
 
-        const update = { last_connection_synced_at: new Date().toISOString() };
+        const update = { last_connection_synced_at: new Date().toISOString(), session_alert_sent_at: null };
         if (refreshed.cookie !== decryptedCookie) update.cookie = encrypt(refreshed.cookie);
         if (refreshedAccountId && refreshedAccountId !== accountId) update.accountId = refreshedAccountId;
         const { error: updateErr } = await supabase.from(table)
@@ -192,7 +194,10 @@ async function refreshSavedSessions(table) {
           .match({ org_uuid, ab_login_uuid, cookie, cron_active: true });
         if (updateErr) throw updateErr;
       } catch (innerErr) {
-        console.error(`❌ Refresh failed for org: ${org_uuid} (${ab_login_uuid}):`, innerErr.message);
+        await sendBankSyncAlert(supabase, {
+          orgUuid: org_uuid, purpose, connectionId: ab_login_uuid,
+          expired: isBankFeedSessionExpired(innerErr), bankStatus: innerErr?.response?.status, label: "Aruba Bank session refresh",
+        });
       }
     }
   } catch (err) {
@@ -201,7 +206,7 @@ async function refreshSavedSessions(table) {
 }
 
 cron.schedule("*/4 * * * *", async () => {
-  await Promise.all([refreshSavedSessions(bankSessionTable()), refreshSavedSessions(bankSessionTable("automatic"))]);
+  await Promise.all([refreshSavedSessions("manual"), refreshSavedSessions("automatic")]);
 });
 
 export async function switchPortfolioRaw(portfolioId, encryptedCookie) {
@@ -320,6 +325,7 @@ router.get("/connection", async (req, res) => {
       .eq("org_uuid", org_uuid).maybeSingle();
     if (error) throw error;
     return res.json({ purpose: purpose ?? "manual", connection: data?.username_encrypted ? {
+      id: data.ab_login_uuid,
       maskedUsername: maskBankUsername(data.username_encrypted),
       hasSession: Boolean(data.has_saved_session),
       lastConnectionSyncedAt: data.last_connection_synced_at,
@@ -1606,6 +1612,8 @@ cron.schedule("* * * * *", createBankFeedWorker({
 }));
 
 router.post("/searchtransactions", async (req, res) => {
+  const notifySync = req.query.bankFeedSync === "true";
+  let connectionId = null;
   try {
     const { org_uuid, ab_login_uuid: requestedUuid, transactionType = "0", includeAccount, bankAccountNumber } = req.query;
     const { startDate, endDate, cursor = 0 } = req.body;
@@ -1623,6 +1631,7 @@ router.post("/searchtransactions", async (req, res) => {
     }
 
     const ab_login_uuid = await resolveBankConnection(org_uuid, requestedUuid);
+    connectionId = ab_login_uuid;
     if (!ab_login_uuid) return res.status(404).json({ error: "Connect an Aruba Bank account first." });
     const { cookie, accountId: savedAccountId } = await getLoginDetails(org_uuid, ab_login_uuid, { requireAccount: !bankAccountNumber });
     let accountId = savedAccountId;
@@ -1645,8 +1654,18 @@ router.post("/searchtransactions", async (req, res) => {
     const result = await searchBankTransactions({
       cookie, accountId, bankAccountNumber, startDate, endDate, transactionType, cursor,
     });
+    if (notifySync) {
+      if (!Array.isArray(result?.items) || result.access === false) throw new FeedError("The bank did not return an accessible transaction feed.");
+      await clearBankSessionAlert(supabase, org_uuid, "manual", connectionId);
+    }
     res.json(feedAccount ? { ...result, feedAccount } : result);
   } catch (err) {
+    if (notifySync && connectionId) {
+      await sendBankSyncAlert(supabase, {
+        orgUuid: req.query.org_uuid, purpose: "manual", connectionId,
+        expired: isBankFeedSessionExpired(err), bankStatus: err?.response?.status, label: "Manual Aruba Bank Feed import",
+      });
+    }
     if (err.response && err.response.data && typeof err.response.data === "string") {
       return res.status(500).json({
         error: "Expected JSON, but received HTML",

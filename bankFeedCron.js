@@ -1,3 +1,5 @@
+import { clearBankSessionAlert, sendBankSyncAlert } from "./bankSyncAlerts.js";
+import { bankSessionTable } from "./bankSessionTable.js";
 import { createHash } from "node:crypto";
 
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -48,49 +50,16 @@ export class BankFeedSessionExpired extends Error {
 
 export function isBankFeedSessionExpired(error) {
   if (error instanceof BankFeedSessionExpired || error?.response?.status === 401) return true;
+  const response = error?.response?.data;
+  const detail = [response?.error, response?.errorDescription, response?.message]
+    .filter(value => typeof value === "string").join(" ");
+  if (/\b(?:invalid|expired|missing)\b.{0,40}\b(?:session|token)\b|\b(?:session|token)\b.{0,40}\b(?:invalid|expired|missing)\b/i.test(detail)) {
+    return true;
+  }
   const responseUrl = error?.response?.request?.res?.responseUrl;
   if (!responseUrl) return false;
   const path = URL.canParse(responseUrl) ? new URL(responseUrl).pathname : "";
   return /(?:^|\/)(?:login|logon|signin)(?:\/|$)/i.test(path);
-}
-
-async function sendImportAlert(supabase, job, sessionExpired, bankStatus) {
-  const { data: schedule, error: scheduleError } = await supabase.from("bank_feed_schedules")
-    .select("session_alert_sent_at").eq("org_uuid", job.org_uuid).eq("active_run_uuid", job.run_uuid)
-    .eq("enabled", true).gt("lease_expires_at", new Date().toISOString()).maybeSingle();
-  if (scheduleError) throw scheduleError;
-  if (!schedule || schedule.session_alert_sent_at) return;
-
-  const { data: admins, error: adminsError } = await supabase.from("users").select("email")
-    .eq("org_uuid", job.org_uuid).eq("status", "ACTIVE").eq("app_admin", true);
-  if (adminsError) throw adminsError;
-  const recipients = [...new Set(admins.map(admin => admin.email?.trim().toLowerCase())
-    .filter(email => email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)))];
-  if (!recipients.length) throw new Error("No active app admin has a valid email address.");
-
-  const [to, ...bcc] = recipients;
-  const { data, error } = await supabase.functions.invoke("send-email", {
-    body: {
-      to, ...(bcc.length ? { bcc } : {}),
-      fromName: "Xonix Bank Feed", replyToEmail: to,
-      subject: sessionExpired
-        ? "Sign in to Aruba Bank to resume Bank Feed imports"
-        : "Scheduled Aruba Bank Feed import failed",
-      html: sessionExpired
-        ? '<p>The scheduled Bank Feed import paused because the Aruba Bank session ended.</p>'
-          + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> and sign in again under Automatic bank feed import. '
-          + 'Imports will resume on the next scheduled run.</p>'
-        : '<p>The scheduled Bank Feed import failed'
-          + (Number.isInteger(bankStatus) ? ' (HTTP ' + bankStatus + ')' : '') + '.</p>'
-          + '<p>Open <a href="https://app.xonix.co/dashboard/integration/ab-connect">AB Connect</a> '
-          + 'and check the import log for details.</p>',
-    },
-  });
-  if (error || data?.success !== true) throw new Error("Bank Feed email delivery failed.");
-  const { error: recordError } = await supabase.from("bank_feed_schedules")
-    .update({ session_alert_sent_at: new Date().toISOString() }).eq("org_uuid", job.org_uuid)
-    .eq("active_run_uuid", job.run_uuid);
-  if (recordError) throw recordError;
 }
 
 function moveDate(value, days) {
@@ -104,7 +73,13 @@ export function createBankFeedWorker({ supabase, loadTargets, search }) {
 
   async function run(job) {
     let errorMessage = null;
+    let connectionId = null;
     try {
+      const { data, error } = await supabase.from(bankSessionTable("automatic"))
+        .select("ab_login_uuid").eq("org_uuid", job.org_uuid).maybeSingle();
+      if (error) throw error;
+      connectionId = data?.ab_login_uuid ?? null;
+
       for await (const { connection, account } of loadTargets(job.org_uuid, job.source_account_number)) {
         const accountKey = hash([job.org_uuid, "ARUBA_BANK", account.id]);
         let start = job.start_date;
@@ -143,6 +118,7 @@ export function createBankFeedWorker({ supabase, loadTargets, search }) {
           start = moveDate(end, 1);
         }
       }
+      if (connectionId) await clearBankSessionAlert(supabase, job.org_uuid, "automatic", connectionId);
     } catch (error) {
       const sessionExpired = isBankFeedSessionExpired(error);
       const bankStatus = error?.response?.status;
@@ -159,11 +135,10 @@ export function createBankFeedWorker({ supabase, loadTargets, search }) {
           : Number.isInteger(bankStatus) ? "Aruba Bank rejected the transaction request (HTTP " + bankStatus + ")."
           : "Could not complete the bank import. Check the Aruba Bank connection.";
       }
-      try {
-        await sendImportAlert(supabase, job, sessionExpired, bankStatus);
-      } catch {
-        console.error("Could not send the Bank Feed failure alert. The next scheduled run can retry.");
-      }
+      await sendBankSyncAlert(supabase, {
+        orgUuid: job.org_uuid, purpose: "automatic", connectionId,
+        expired: sessionExpired, bankStatus, runId: job.run_uuid, label: "Scheduled Aruba Bank Feed import",
+      });
     }
     const { error } = await supabase.rpc("finish_aruba_bank_feed_run", { p_run: job.run_uuid, p_error: errorMessage });
     if (error) console.error("Could not record the scheduled bank feed result.", error.code);
