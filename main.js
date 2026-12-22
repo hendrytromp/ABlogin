@@ -40,13 +40,6 @@ const loginHandler = async (req, res) => {
     }
     const bankUsername = username?.trim() || (connection?.username_encrypted && decrypt(connection.username_encrypted));
     if (!bankUsername) return res.status(400).json({ error: "Enter a bank username for this connection." });
-    const otherTable = bankSessionTable(purpose === "automatic" ? "manual" : "automatic");
-    const { data: other, error: otherError } = await api.supabase.from(otherTable)
-      .select("username_encrypted").eq("org_uuid", org_uuid).maybeSingle();
-    if (otherError) throw otherError;
-    if (other?.username_encrypted && decrypt(other.username_encrypted).trim().toLowerCase() === bankUsername.trim().toLowerCase()) {
-      return res.status(409).json({ code: "BANK_LOGIN_PURPOSE_CONFLICT", error: "Use a different Aruba Bank username for automatic imports and manual banking." });
-    }
     await api.login(bankUsername, password, org_uuid, connectionUuid, purpose);
     return res.status(200).json({ ab_login_uuid: connectionUuid });
   } catch (error) {
