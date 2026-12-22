@@ -1313,7 +1313,7 @@ router.get("/bills/transfer-status", async (req, res) => {
 
 router.post("/bills/transaction", async (req, res) => {
   const org = req.query.org_uuid;
-  const { billId, source, beneficiaryAccountNumber, amount, description } = req.body ?? {};
+  const { billId, source, beneficiaryAccountNumber, amount, description, reviewedPortfolio, reviewedAccountUuid } = req.body ?? {};
   const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   if (typeof billId !== "string" || !uuid.test(billId) || typeof source !== "string" || !/^\d{5,32}$/.test(source)
     || typeof beneficiaryAccountNumber !== "string" || !/^\d{4,32}$/.test(beneficiaryAccountNumber)
@@ -1350,6 +1350,10 @@ router.post("/bills/transaction", async (req, res) => {
       .select("ab_login_uuid,portfolio_name,account_uuid").eq("org_uuid", org).eq("currency", "AWG")
       .eq("bank_account_number", source).maybeSingle();
     if (accountError || !account) return res.status(409).json({ error: "Choose a linked AWG bank source account." });
+    if ((reviewedPortfolio !== undefined || reviewedAccountUuid !== undefined)
+        && (reviewedPortfolio !== account.portfolio_name || reviewedAccountUuid !== account.account_uuid)) {
+      return res.status(409).json({ error: "The reviewed portfolio or QuickBooks account changed. Review the transfer again." });
+    }
     const [{ data: ledger }, { data: beneficiary }, { data: previous, error: historyError }] = await Promise.all([
       userDb.from("accounts").select("qbo_account_uuid").eq("org_uuid", org).eq("entity_uuid", bill.entity_uuid)
         .eq("qbo_account_uuid", account.account_uuid).eq("status", "ACTIVE").eq("pos_concept", "BANK").maybeSingle(),
