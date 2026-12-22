@@ -319,7 +319,7 @@ router.get("/connection", async (req, res) => {
       .select("ab_login_uuid, username_encrypted, last_connection_synced_at, has_saved_session:cookie")
       .eq("org_uuid", org_uuid).maybeSingle();
     if (error) throw error;
-    return res.json({ connection: data?.username_encrypted ? {
+    return res.json({ purpose: purpose ?? "manual", connection: data?.username_encrypted ? {
       maskedUsername: maskBankUsername(data.username_encrypted),
       hasSession: Boolean(data.has_saved_session),
       lastConnectionSyncedAt: data.last_connection_synced_at,
