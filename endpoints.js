@@ -77,8 +77,18 @@ router.post("/logout", async (req, res) => {
           timeout: 10000,
         });
       } catch (error) {
-        console.error("Aruba Bank logout failed:", error.response?.status ?? error.code);
-        return res.status(502).json({ error: "Aruba Bank did not confirm logout." });
+        // A failed logout can also mean the saved cookie has already expired.
+        // Check the cookie on a read-only endpoint before clearing it locally.
+        let expired = false;
+        try {
+          await getAccountOverview(headers.Cookie, AbortSignal.timeout(5000));
+        } catch (probeError) {
+          expired = isBankFeedSessionExpired(probeError);
+        }
+        if (!expired) {
+          console.error("Aruba Bank logout failed:", error.response?.status ?? error.code);
+          return res.status(502).json({ error: "Aruba Bank did not confirm logout." });
+        }
       }
     }
 
@@ -86,9 +96,12 @@ router.post("/logout", async (req, res) => {
       .from(table)
       .update({ cookie: null, token: null, cron_active: false })
       .match(connection);
-    const { data: cleared, error } = await (session.cookie === null
+    const sameCookie = session.cookie === null
       ? update.is("cookie", null)
-      : update.eq("cookie", session.cookie))
+      : update.eq("cookie", session.cookie);
+    const { data: cleared, error } = await (session.token === null
+      ? sameCookie.is("token", null)
+      : sameCookie.eq("token", session.token))
       .select("ab_login_uuid")
       .maybeSingle();
 
