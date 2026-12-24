@@ -1,4 +1,4 @@
-import { clearBankSessionAlert, sendBankSyncAlert } from "./bankSyncAlerts.js";
+import { sendBankSyncAlert } from "./bankSyncAlerts.js";
 import { createHash } from "node:crypto";
 
 const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -114,7 +114,6 @@ export function createBankFeedWorker({ supabase, resolveConnection, loadTargets,
           start = moveDate(end, 1);
         }
       }
-      if (connectionId) await clearBankSessionAlert(supabase, job.org_uuid, "automatic", connectionId);
     } catch (error) {
       const sessionExpired = isBankFeedSessionExpired(error);
       const bankStatus = error?.response?.status;
@@ -132,7 +131,7 @@ export function createBankFeedWorker({ supabase, resolveConnection, loadTargets,
           : "Could not complete the bank import. Check the Aruba Bank connection.";
       }
       await sendBankSyncAlert(supabase, {
-        orgUuid: job.org_uuid, purpose: "automatic", connectionId,
+        orgUuid: job.org_uuid, connectionId,
         expired: sessionExpired, bankStatus, runId: job.run_uuid, label: "Scheduled Aruba Bank Feed import",
       });
     }
